@@ -138,6 +138,7 @@ fn detailed_trace(admin: &Harness, id: u128) -> DecisionTrace {
                 rank: 0,
                 pin_rank: Candidate::PIN_TARGET,
                 residency: Default::default(),
+                slots_full: false,
             },
             Candidate {
                 target: remote.clone(),
@@ -150,6 +151,7 @@ fn detailed_trace(admin: &Harness, id: u128) -> DecisionTrace {
                 rank: 1,
                 pin_rank: Candidate::PIN_TARGET,
                 residency: Default::default(),
+                slots_full: false,
             },
         ],
         exclusions: vec![Exclusion {

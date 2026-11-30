@@ -3158,6 +3158,8 @@ impl AdminApi {
                             "residency",
                             Value::from(candidate.residency.as_str()),
                         );
+                        // Why a lower score can come first.
+                        object.push("slots_full", Value::from(candidate.slots_full));
                         let terms = &candidate.terms;
                         let mut breakdown = Object::new();
                         breakdown.push("priority_rank", Value::from(terms.priority_rank));
@@ -4540,6 +4542,8 @@ impl AdminApi {
                             "residency",
                             Value::from(candidate.residency.as_str()),
                         );
+                        // Why a lower score can come first.
+                        object.push("slots_full", Value::from(candidate.slots_full));
                         Value::Object(object)
                     })
                     .collect(),

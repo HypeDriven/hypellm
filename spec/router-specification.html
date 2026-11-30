@@ -629,6 +629,7 @@
 </tr>
 </tbody>
 </table></div>
+<p><strong>Free slots before waiting.</strong> Among candidates the operator's declarations rank equal (pin standing, preference rank, policy weight, cost and locality), a warm target with a free concurrency slot is ordered ahead of a full one whatever their measured terms, because the queue term saturates and cannot price a wait. Targets trade only the places they already hold; a cold target never moves, and a full target is still waited for when its only alternatives are dearer, remote or ranked below it.</p>
 <h2 id="64-example-priority-policy">6.4 Example priority policy</h2>
 <p>Conceptual configuration (the implementation uses the native config grammar and management API; JSON shown for readability):</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>

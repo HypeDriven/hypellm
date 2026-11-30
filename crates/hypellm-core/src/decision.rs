@@ -573,6 +573,10 @@ pub struct Candidate {
     /// *why* a colder target was passed over, which is not reconstructable
     /// from the affinity total alone.
     pub residency: ResidencyClass,
+    /// Whether every slot was taken at decision time, so that choosing this
+    /// target meant waiting. Puts it behind an equally preferred warm target
+    /// with a free one; see `policy::free_slots_first`.
+    pub slots_full: bool,
 }
 
 impl Candidate {
@@ -1021,6 +1025,7 @@ mod tests {
                 rank: 0,
                 pin_rank: Candidate::PIN_TARGET,
                 residency: ResidencyClass::Unmanaged,
+                slots_full: false,
             }],
             exclusions: vec![
                 Exclusion {

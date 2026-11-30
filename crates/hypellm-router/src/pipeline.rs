@@ -990,7 +990,8 @@ fn execute_once(
         .as_ref()
         .and_then(|key| conversation_target(state, &fleet_view, key, context.now_millis));
     let live = crate::fleet::FleetAwareLiveState::new(state.health.as_ref(), &fleet_view)
-        .with_conversation_target(conversation_target.as_ref());
+        .with_conversation_target(conversation_target.as_ref())
+        .with_admission(&state.admission);
     let route = snapshot.route(&context, request, &live);
 
     let mut trace = DecisionTrace {

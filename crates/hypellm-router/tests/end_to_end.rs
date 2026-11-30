@@ -3468,3 +3468,55 @@ fn a_stream_for_a_cold_model_is_told_the_model_is_starting_and_roughly_how_long(
     assert_eq!(seen.last().map(String::as_str), Some(r#"{"status":"ready"}"#));
     assert!(response.body.contains("warm now"), "{}", response.body);
 }
+
+#[test]
+fn streams_fill_both_machines_before_any_waits() {
+    // Two equal targets, two slots and a queue each. The second has answered
+    // slowly, so the score prefers the first even when it is full: four
+    // streams used to run two and two-in-line on it with the other idle.
+    let upstream = FakeUpstream::start(slow_stream());
+    let port = upstream.address.port();
+    let mut config = String::from(
+        "settings state_dir=/tmp/hypellm-test default_deadline_ms=9000 retry_budget_ms=9000 max_attempts=3\ntenant id=acme\n",
+    );
+    for id in ["a", "b"] {
+        config += &format!(
+            "provider id={id} family=openai scheme=http host=127.0.0.1 port={port} base_path=/v1 egress=local\n\
+             target id={id}:model provider={id} model=test-model local=true operations=chat \\\n\
+             \x20      streaming=true context=100000 max_output=8192 concurrency=2\n\
+             quota scope=target:{id}:model concurrency=2 queued=16\n"
+        );
+    }
+    config += "alias id=test-alias targets=a:model,b:model\n\
+               grant scope=tenant:acme model=* allow=true\n\
+               binding id=default scope=tenant:acme model=* prefer=*\n";
+    let harness = Harness::start(upstream, router_with_config_text(&config));
+    let slow = hypellm_core::ids::TargetId::new("b:model").unwrap();
+    harness
+        .router
+        .state
+        .health
+        .entry(&slow, hypellm_core::canonical::Operation::Chat)
+        .first_byte_ewma
+        .observe(60_000);
+
+    let (address, key) = (harness.address, harness.router.api_key.clone());
+    let streams: Vec<_> = (0..4)
+        .map(|_| {
+            let key = key.clone();
+            let stream = std::thread::spawn(move || stream_from(address, &key, true));
+            // Arrivals in turn, all well inside the 300 ms each stream takes.
+            std::thread::sleep(Duration::from_millis(40));
+            stream
+        })
+        .collect();
+    for stream in streams {
+        let response = stream.join().expect("stream thread");
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(
+            statuses(&response.body).is_empty(),
+            "a stream waited while the other machine had a free slot: {}",
+            response.body
+        );
+    }
+}

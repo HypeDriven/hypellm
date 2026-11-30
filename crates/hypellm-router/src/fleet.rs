@@ -2929,6 +2929,8 @@ pub struct FleetAwareLiveState<'a> {
     view: &'a FleetView,
     /// The target that last served this request's conversation, if any.
     conversation: Option<&'a TargetId>,
+    /// Where concurrency slots and waiting lines are counted.
+    admission: Option<&'a hypellm_core::admission::AdmissionController>,
 }
 
 impl<'a> FleetAwareLiveState<'a> {
@@ -2942,7 +2944,19 @@ impl<'a> FleetAwareLiveState<'a> {
             health,
             view,
             conversation: None,
+            admission: None,
         }
+    }
+
+    /// Report full targets from admission's own counters, which include
+    /// reservations that have not been dispatched yet.
+    #[must_use]
+    pub const fn with_admission(
+        mut self,
+        admission: &'a hypellm_core::admission::AdmissionController,
+    ) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     /// Prefer the target that last served this request's conversation.
@@ -2987,6 +3001,12 @@ impl hypellm_core::policy::LiveState for FleetAwareLiveState<'_> {
     }
     fn has_capacity(&self, target: &TargetId) -> bool {
         self.health.has_capacity(target)
+    }
+    fn slots_full(&self, target: &TargetId) -> bool {
+        // A free slot with a line in front of it is not free to an arrival.
+        self.admission
+            .and_then(|admission| admission.target_scope(target))
+            .is_some_and(|scope| !scope.has_capacity() || scope.queued() > 0)
     }
     fn admin_override(&self, target: &TargetId) -> Option<hypellm_core::target::AdminState> {
         self.health.admin_override(target)

@@ -233,6 +233,17 @@ pub trait LiveState {
     /// Whether the target has any admission capacity left at all.
     fn has_capacity(&self, target: &TargetId) -> bool;
 
+    /// Whether a request sent to this target now would wait for a slot.
+    ///
+    /// Not a filter, unlike [`LiveState::has_capacity`]: a full target with a
+    /// queue is still eligible. It only says which of two equally preferred
+    /// targets can start first. `false`, the default, leaves the order to the
+    /// score, so policy simulation is unaffected.
+    fn slots_full(&self, target: &TargetId) -> bool {
+        let _ = target;
+        false
+    }
+
     /// An operator-set administrative state that overrides the configured one.
     ///
     /// Specification 13 makes drain, maintenance, and quarantine operational
@@ -681,6 +692,7 @@ impl PolicySnapshot {
         // cheap fallback outscores a healthy remote pin on the locality and
         // cost terms, and the pin is never tried at all.
         candidates.sort_by(|a, b| a.ordering_key().cmp(&b.ordering_key()));
+        free_slots_first(&mut candidates);
         exclusions.sort_by(|a, b| a.target.cmp(&b.target).then_with(|| a.reason.cmp(&b.reason)));
 
         RouteOutcome {
@@ -1055,6 +1067,47 @@ impl PolicySnapshot {
             rank,
             pin_rank,
             residency,
+            slots_full: live.slots_full(&target.id),
+        }
+    }
+}
+
+/// Put a target with a free slot ahead of a full one that policy ranks equal.
+///
+/// The queue penalty saturates at a full target, so it cannot outweigh a
+/// slower peer's latency penalty: without this, requests line up behind a full
+/// target while an equally preferred one sits idle. Waiting is for when every
+/// such target is full.
+///
+/// Equal means everything an operator declares: pin standing, rank, weight,
+/// cost and locality. So a full local target is still waited for rather than
+/// spilled onto a dearer remote one, and only what the router measured can be
+/// overruled. Targets trade only the places they already hold, and only warm
+/// ones do: a full warm target is no reason to start a model the score would
+/// not have started.
+fn free_slots_first(candidates: &mut [Candidate]) {
+    if !candidates.iter().any(|c| c.slots_full) {
+        return;
+    }
+    let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (index, c) in candidates.iter().enumerate() {
+        if c.residency != ResidencyClass::Activating && !c.residency.requires_activation() {
+            let t = &c.terms;
+            groups
+                .entry((c.pin_rank, t.priority_rank, t.policy_weight, t.cost, t.locality))
+                .or_default()
+                .push(index);
+        }
+    }
+    let scored = candidates.to_vec();
+    for places in groups.values() {
+        // Stable, so the score still orders the free ones and the full ones.
+        let mut order: Vec<&Candidate> = places.iter().filter_map(|i| scored.get(*i)).collect();
+        order.sort_by_key(|c| c.slots_full);
+        for (index, candidate) in places.iter().zip(order) {
+            if let Some(place) = candidates.get_mut(*index) {
+                *place = candidate.clone();
+            }
         }
     }
 }
@@ -2633,6 +2686,128 @@ mod tests {
         let outcome = route(&s, &request("does-not-exist"));
         assert!(outcome.candidates.is_empty());
         assert!(outcome.exclusions.is_empty());
+    }
+
+    /// `full` has no free slot; `cold` would have to be started. `slow` is
+    /// penalised as far as the latency term goes.
+    #[derive(Debug, Default)]
+    struct Slots {
+        full: Vec<&'static str>,
+        cold: Vec<&'static str>,
+        slow: Vec<&'static str>,
+    }
+    impl LiveState for Slots {
+        fn circuit_open(&self, _t: &TargetId) -> bool {
+            false
+        }
+        fn health_penalty(&self, _t: &TargetId) -> i64 {
+            0
+        }
+        fn latency_penalty(&self, t: &TargetId) -> i64 {
+            if self.slow.contains(&t.as_str()) { -50_000 } else { 0 }
+        }
+        fn queue_penalty(&self, _t: &TargetId) -> i64 {
+            0
+        }
+        fn affinity_bonus(&self, _t: &TargetId) -> i64 {
+            0
+        }
+        fn has_capacity(&self, _t: &TargetId) -> bool {
+            true
+        }
+        fn slots_full(&self, t: &TargetId) -> bool {
+            self.full.contains(&t.as_str())
+        }
+        fn residency_class(&self, t: &TargetId) -> ResidencyClass {
+            if self.cold.contains(&t.as_str()) {
+                ResidencyClass::ColdFits
+            } else {
+                ResidencyClass::Resident
+            }
+        }
+    }
+
+    /// Two local twins and a dearer remote, all in one preference.
+    fn twins(live: &Slots) -> Vec<String> {
+        let mut s = snapshot_with_open_binding();
+        s.targets.insert(tid("local:twin"), target("local:twin", "local", true, 65_536, 0));
+        s.allowlisted_targets.insert(tid("local:twin"));
+        let alias = s.aliases.get_mut(&aid("code-premium")).unwrap();
+        alias.permitted_targets =
+            vec![tid("local:qwen"), tid("local:twin"), tid("anthropic:claude")];
+        route_with(&s, &request("code-premium"), live)
+            .candidates
+            .iter()
+            .map(|c| c.target.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_full_target_is_not_queued_for_while_its_equal_has_a_free_slot() {
+        // The free one is as slow as the score can say, so the score alone
+        // puts it last.
+        let live = Slots {
+            slow: vec!["local:twin"],
+            ..Slots::default()
+        };
+        assert_eq!(twins(&live)[0], "local:qwen", "the fixture must prefer the fast one");
+        let live = Slots {
+            full: vec!["local:qwen"],
+            ..live
+        };
+        assert_eq!(twins(&live)[0], "local:twin");
+        // With both full there is nothing to step aside for.
+        let live = Slots {
+            full: vec!["local:qwen", "local:twin"],
+            ..live
+        };
+        assert_eq!(twins(&live)[0], "local:qwen");
+    }
+
+    #[test]
+    fn a_full_local_target_is_waited_for_rather_than_spilled_onto_a_dearer_one() {
+        let live = Slots {
+            full: vec!["local:qwen", "local:twin"],
+            ..Slots::default()
+        };
+        assert_eq!(twins(&live)[2], "anthropic:claude");
+    }
+
+    #[test]
+    fn a_full_warm_target_does_not_promote_a_cold_one() {
+        let live = Slots {
+            full: vec!["local:qwen"],
+            cold: vec!["local:twin"],
+            ..Slots::default()
+        };
+        assert_eq!(twins(&live)[0], "local:qwen");
+    }
+
+    #[test]
+    fn a_full_target_the_operator_ranks_first_is_still_tried_first() {
+        let mut s = snapshot_with_open_binding();
+        s.targets.insert(tid("local:twin"), target("local:twin", "local", true, 65_536, 0));
+        s.allowlisted_targets.insert(tid("local:twin"));
+        s.aliases.get_mut(&aid("code-premium")).unwrap().permitted_targets =
+            vec![tid("local:qwen"), tid("local:twin")];
+        for binding in &mut s.bindings {
+            binding.preferences = ["local:qwen", "local:twin"]
+                .iter()
+                .zip(0u16..)
+                .map(|(t, rank)| TargetPreference {
+                    selector: TargetSelector::Exact(tid(t)),
+                    rank,
+                    weight: 0,
+                })
+                .collect();
+        }
+        let live = Slots {
+            full: vec!["local:qwen"],
+            ..Slots::default()
+        };
+        let outcome = route_with(&s, &request("code-premium"), &live);
+        assert_eq!(outcome.candidates[0].target.as_str(), "local:qwen");
+        assert_eq!(outcome.candidates[1].target.as_str(), "local:twin");
     }
 
     #[test]
