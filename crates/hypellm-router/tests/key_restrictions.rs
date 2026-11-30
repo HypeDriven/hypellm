@@ -509,3 +509,238 @@ fn a_jobs_class_is_its_principals_lowered_by_its_key_and_never_raised() {
     ));
     assert_eq!(class_of(&other), "batch", "a batch key did not lower its job");
 }
+
+// -- One key per model family --------------------------------------------
+//
+// Two families behind the same aliases, each on a GPU an autoscaler starts when
+// that target's demand series move. A key limited to one family must never
+// move the other's, or a user of one model starts the other's machine.
+//
+// Adversarial throughout: the family the key is kept off sorts first by target
+// id and is preferred by the binding, so anything that falls back to either
+// order charges the wrong machine.
+
+const KEPT_OFF: [&str; 2] = ["a-inkling:model", "a-inkling:semif"];
+const KEPT: [&str; 2] = ["z-qwen:model", "z-qwen:semif"];
+
+/// The chat and the rerank request, each with the alias and the one kept
+/// target that serves it.
+fn family_requests() -> [(&'static str, &'static str, &'static str, String); 2] {
+    [
+        ("/v1/chat/completions", "agent", KEPT[0], chat("agent", "x")),
+        (
+            "/v1/rerank",
+            "decide",
+            KEPT[1],
+            r#"{"model":"decide","query":"which?","documents":["one","two","three"]}"#.to_owned(),
+        ),
+    ]
+}
+
+/// The two families' scorer replies differ only in the model they report.
+fn score_response(model: &str) -> CannedResponse {
+    CannedResponse::json(
+        200,
+        &format!(
+            r#"{{"id":"row-1","option_ids":["0","1","2"],"probabilities":[0.1,0.8,0.1],
+                "option_logits":[22.3,27.7,20.9],"input_tokens":131,
+                "model":{{"source":"{model}","gguf":{{"file":"{model}.gguf"}}}},
+                "forward_seconds":0.48}}"#
+        ),
+    )
+}
+
+struct Families {
+    harness: Harness,
+    inkling: FakeUpstream,
+    qwen: FakeUpstream,
+}
+
+/// A router with every target of both families probed unreachable.
+fn two_cold_families(path: &str) -> Families {
+    let reply = |name: &str| {
+        if path == "/v1/rerank" {
+            score_response(name)
+        } else {
+            ok_response(name)
+        }
+    };
+    let inkling = FakeUpstream::start(reply("inkling"));
+    let qwen = FakeUpstream::start(reply("qwen"));
+    let family = |id: &str, port: u16| {
+        format!(
+            "\
+provider id={id} family=llamacpp scheme=http host=127.0.0.1 port={port} base_path=/v1 egress=local recovery_wait_ms=8000
+provider id={id}-semif family=semif scheme=http host=127.0.0.1 port={port} egress=local recovery_wait_ms=8000
+target id={id}:model provider={id} model={id} local=true operations=chat \\
+       streaming=true context=100000 max_output=8192
+target id={id}:semif provider={id}-semif model={id} local=true operations=rerank \\
+       capabilities=rerank streaming=false context=4096 max_output=1
+"
+        )
+    };
+    let config = format!(
+        "\
+settings default_deadline_ms=9000 retry_budget_ms=9000 max_attempts=3
+tenant id=acme
+{}{}\
+alias id=agent targets=a-inkling:model,z-qwen:model family_failover=true
+alias id=decide capability=rerank targets=a-inkling:semif,z-qwen:semif
+grant scope=tenant:acme model=* allow=true
+binding id=chat scope=tenant:acme model=agent prefer=a-inkling:model,z-qwen:model
+binding id=decide scope=tenant:acme model=decide prefer=a-inkling:semif,z-qwen:semif
+",
+        family("a-inkling", inkling.address.port()),
+        family("z-qwen", qwen.address.port()),
+    );
+    let families = Families {
+        harness: Harness::start(router_with_config(&inkling, &config)),
+        inkling,
+        qwen,
+    };
+    for target in KEPT_OFF.iter().chain(&KEPT) {
+        families.probe(target, false);
+    }
+    families
+}
+
+impl Families {
+    /// Two probes, which is what moves a target between reachable and not.
+    fn probe(&self, target: &str, ok: bool) {
+        let target = TargetId::new(target).unwrap();
+        for _ in 0..2 {
+            self.harness.router.state.health.record_probe(&target, ok);
+        }
+    }
+
+    fn keep_to_qwen(&self) {
+        self.harness.restrict(KeyRestriction {
+            targets: Some(KEPT.iter().map(|t| TargetId::new(*t).unwrap()).collect()),
+            ..KeyRestriction::default()
+        });
+    }
+
+    fn waiting(&self, alias: &str, target: &str) -> i64 {
+        use hypellm_telemetry::{LabelName, Labels, names};
+        let labels = Labels::new()
+            .with(LabelName::Reason, "recovery")
+            .with(LabelName::Alias, alias)
+            .with(LabelName::Target, target);
+        self.harness
+            .router
+            .state
+            .telemetry
+            .metrics
+            .gauge_value(names::PENDING_REQUESTS, &labels)
+            .unwrap_or(0)
+    }
+
+    /// Poll until a request is counted as waiting on `target`.
+    fn until_waiting(&self, alias: &str, target: &str) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while self.waiting(alias, target) == 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "no request was ever counted as waiting on {target}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// No series an autoscaler starts a machine on names a kept-off target.
+    ///
+    /// A series that exists at zero fails too: the gauge returns to zero when
+    /// the wait ends, so existing at all is the evidence it once moved.
+    fn assert_kept_off_untouched(&self) {
+        let exposition = self.harness.router.state.telemetry.metrics.exposition();
+        for line in exposition.lines().filter(|line| {
+            [
+                "hypellm_pending_requests",
+                "hypellm_queue_depth",
+                "hypellm_active_streams",
+                "hypellm_upstream_",
+            ]
+            .iter()
+            .any(|name| line.starts_with(name))
+        }) {
+            for target in KEPT_OFF {
+                assert!(!line.contains(target), "the other family's series moved: {line}");
+            }
+        }
+        assert_eq!(self.inkling.served(), 0, "the other family was dialled");
+    }
+
+    /// Start the request, see it held on the kept target alone, bring that
+    /// target back, and return the answer.
+    fn hold_then_wake(&self, path: &str, alias: &str, target: &str, body: &str) -> Response {
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| self.harness.request("POST", path, body));
+            self.until_waiting(alias, target);
+            // Several retry rounds, so a later round charging the other
+            // family would be seen.
+            std::thread::sleep(Duration::from_millis(1_200));
+            assert!(!request.is_finished(), "{path} was answered instead of held");
+            assert_eq!(self.waiting(alias, target), 1, "{path}");
+            self.assert_kept_off_untouched();
+            self.probe(target, true);
+            request.join().expect("request thread")
+        })
+    }
+}
+
+#[test]
+fn with_both_families_cold_a_restricted_key_waits_on_its_own_and_wakes_no_other() {
+    for (path, alias, target, body) in family_requests() {
+        let families = two_cold_families(path);
+        families.keep_to_qwen();
+
+        let response = families.hold_then_wake(path, alias, target, &body);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        assert!(response.body.contains("qwen"), "{path}: {}", response.body);
+        if path == "/v1/rerank" {
+            assert_eq!(
+                response.json().get("hypellm").unwrap().field_str("native_model").unwrap(),
+                "qwen.gguf",
+                "per-model thresholds need the model that scored it"
+            );
+        }
+        assert_eq!(families.qwen.served(), 1, "{path}");
+        assert_eq!(families.waiting(alias, target), 0, "{path}: the wait was not released");
+        families.assert_kept_off_untouched();
+    }
+}
+
+#[test]
+fn a_restricted_key_waits_for_its_cold_family_while_the_other_is_warm() {
+    for (path, alias, target, body) in family_requests() {
+        let families = two_cold_families(path);
+        for kept_off in KEPT_OFF {
+            families.probe(kept_off, true);
+        }
+        families.keep_to_qwen();
+
+        let response = families.hold_then_wake(path, alias, target, &body);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        assert!(response.body.contains("qwen"), "{path}: {}", response.body);
+        families.assert_kept_off_untouched();
+    }
+}
+
+#[test]
+fn without_a_restriction_both_families_cold_charges_the_first_by_target_id() {
+    // The control for the two tests above: the same fixture, the same
+    // requests, no restriction. It is also why every key that can reach an
+    // alias with two families has to be restricted.
+    for (path, alias, _, body) in family_requests() {
+        let families = two_cold_families(path);
+        let first = if alias == "agent" { KEPT_OFF[0] } else { KEPT_OFF[1] };
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| families.harness.request("POST", path, &body));
+            families.until_waiting(alias, first);
+            families.probe(first, true);
+            assert_eq!(request.join().expect("request thread").status, 200, "{path}");
+        });
+        assert_eq!(families.inkling.served(), 1, "{path}");
+        assert_eq!(families.qwen.served(), 0, "{path}");
+    }
+}
