@@ -1249,8 +1249,13 @@ impl EventSink for StreamSink<'_> {
             }
             self.defer_for_recovery = false;
         }
-        let mut comment = String::new();
+        // A blank line on both sides, so a client that splits the stream into
+        // blocks finds the status alone in one, whatever it follows (a
+        // keepalive ends in a single newline). A blank line with no data
+        // before it dispatches no event.
+        let mut comment = String::from("\n");
         wire_sse::encode_comment(&mut comment, &format!(" hypellm-status {}", status.to_json()));
+        comment.push('\n');
         if self.push(&comment).is_ok() {
             self.last_status = Some(status);
         }

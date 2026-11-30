@@ -3312,11 +3312,22 @@ fn stream_from(address: SocketAddr, key: &str, ask_for_status: bool) -> Response
 }
 
 /// The `hypellm-status` comments in a body, in order, as their JSON text.
+///
+/// Read as whole blocks: a status sharing a block with a keepalive or an event
+/// is a failure, not one fewer status.
 fn statuses(body: &str) -> Vec<String> {
-    body.lines()
-        .filter_map(|line| line.strip_prefix(": hypellm-status "))
+    let found: Vec<String> = body
+        .split("\n\n")
+        .filter_map(|block| block.trim_matches('\n').strip_prefix(": hypellm-status "))
+        .filter(|status| !status.contains('\n'))
         .map(str::to_owned)
-        .collect()
+        .collect();
+    assert_eq!(
+        found.len(),
+        body.matches("hypellm-status").count(),
+        "a status is not in a block of its own: {body}"
+    );
+    found
 }
 
 fn slow_stream() -> CannedResponse {
