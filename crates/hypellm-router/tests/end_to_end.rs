@@ -1274,6 +1274,90 @@ binding id=default scope=tenant:acme model=* prefer=local:first,local:second
     assert_eq!(harness.upstream.served(), 2, "the router should have retried");
 }
 
+// -- X-HypeLLM-Model ---------------------------------------------------------
+
+/// Two targets behind one alias, with different native models, the first of
+/// which answers 503 so the second serves.
+fn failover_to_model_b(upstream: &FakeUpstream) -> TestRouter {
+    let port = upstream.address.port();
+    let config = format!(
+        "\
+settings default_deadline_ms=5000 retry_budget_ms=5000 max_attempts=3
+tenant id=acme
+provider id=local family=openai scheme=http host=127.0.0.1 port={port} base_path=/v1 egress=local
+target id=local:first provider=local model=model-a local=true operations=chat \\
+       streaming=true context=100000 max_output=8192
+target id=local:second provider=local model=model-b local=true operations=chat \\
+       streaming=true context=100000 max_output=8192
+alias id=test-alias targets=local:first,local:second family_failover=true
+grant scope=tenant:acme model=* allow=true
+binding id=default scope=tenant:acme model=* prefer=local:first,local:second
+"
+    );
+    router_with_config(upstream, &config)
+}
+
+#[test]
+fn every_dialect_names_the_native_model_that_served_it() {
+    let harness = Harness::default(chat_completion_response());
+    let anthropic = r#"{"model":"test-alias","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    for (path, body) in [
+        ("/v1/chat/completions", CHAT_BODY),
+        ("/v1/messages", anthropic),
+    ] {
+        let response = harness.request("POST", path, body, true);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        // The native model, not the alias the body already echoes.
+        assert_eq!(response.header("x-hypellm-model"), Some("test-model"), "{path}");
+    }
+}
+
+#[test]
+fn the_model_header_names_the_target_that_answered_after_a_failover() {
+    let upstream = FakeUpstream::start_sequence(vec![
+        CannedResponse::json(503, r#"{"error":{"type":"api_error"}}"#),
+        CannedResponse::json(
+            200,
+            r#"{"id":"ok","model":"whatever","choices":[{"message":{"content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        ),
+    ]);
+    let router = failover_to_model_b(&upstream);
+    let harness = Harness::start(upstream, router);
+
+    let response = harness.request("POST", "/v1/chat/completions", CHAT_BODY, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(harness.upstream.served(), 2, "the first target must have been tried");
+    assert_eq!(response.header("x-hypellm-model"), Some("model-b"));
+}
+
+#[test]
+fn a_stream_head_names_the_target_that_answered_after_a_failover() {
+    let upstream = FakeUpstream::start_sequence(vec![
+        CannedResponse::json(503, r#"{"error":{"type":"api_error"}}"#),
+        CannedResponse::event_stream(&[
+            r#"{"id":"1","choices":[{"delta":{"role":"assistant","content":"ok"}}]}"#,
+            r#"{"id":"1","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]),
+    ]);
+    let router = failover_to_model_b(&upstream);
+    let harness = Harness::start(upstream, router);
+
+    let body =
+        r#"{"model":"test-alias","messages":[{"role":"user","content":"x"}],"stream":true}"#;
+    let response = harness.request("POST", "/v1/chat/completions", body, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(harness.upstream.served(), 2, "the first target must have been tried");
+    assert_eq!(response.header("x-hypellm-model"), Some("model-b"));
+}
+
+#[test]
+fn an_error_names_no_model() {
+    let harness = Harness::default(CannedResponse::json(400, r#"{"error":{"type":"invalid_request_error"}}"#));
+    let response = harness.request("POST", "/v1/chat/completions", CHAT_BODY, true);
+    assert_ne!(response.status, 200);
+    assert_eq!(response.header("x-hypellm-model"), None);
+}
+
 #[test]
 fn a_tenant_residency_requirement_excludes_a_target_in_another_region() {
     // Specification 6.2 lists residency among the eligibility filters, and
@@ -2727,6 +2811,8 @@ fn a_job_is_accepted_runs_and_yields_its_result() {
     let accepted = harness.request("POST", "/v1/jobs", CHAT_BODY, true);
     assert_eq!(accepted.status, 202, "body: {}", accepted.body);
     assert!(accepted.body.contains("\"state\":\"queued\""), "{}", accepted.body);
+    // Before it has run, a job can only name the alias it was submitted for.
+    assert_eq!(accepted.header("x-hypellm-model"), Some("test-alias"));
     let job_id = accepted
         .body
         .split("\"job_id\":\"")
@@ -2751,8 +2837,12 @@ fn a_job_is_accepted_runs_and_yields_its_result() {
         done.body
     );
 
+    // Once it has, the target that served it.
+    assert_eq!(done.header("x-hypellm-model"), Some("test-model"));
+
     let result = harness.request("GET", &format!("/v1/jobs/{job_id}/result"), "", true);
     assert_eq!(result.status, 200, "body: {}", result.body);
+    assert_eq!(result.header("x-hypellm-model"), Some("test-model"));
     assert!(
         result.body.contains("chat.completion"),
         "the result is not a chat response: {}",

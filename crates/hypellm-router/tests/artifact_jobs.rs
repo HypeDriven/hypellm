@@ -193,9 +193,15 @@ fn an_artifact_job_reaches_its_shim_and_its_parts_are_served_as_attachments() {
         ShimPart::honest("mesh", "model/gltf-binary", &glb),
         ShimPart::honest("points", "application/octet-stream", &ply),
     ]));
-    let job = h.submit(&mesh_job());
+    let submitted = h.call("POST", "/v1/jobs", &mesh_job());
+    assert_eq!(submitted.status, 202, "{}", submitted.text());
+    // The alias until it has run; the shim target's native model after.
+    assert_eq!(submitted.header("x-hypellm-model").as_deref(), Some("mesh"));
+    let job = submitted.json().get("job_id").and_then(Value::as_str).unwrap().to_owned();
     let view = h.wait_terminal(&job);
     assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
+    let polled = h.call("GET", &format!("/v1/jobs/{job}"), "");
+    assert_eq!(polled.header("x-hypellm-model").as_deref(), Some("trellis"));
     let parts = view.get("parts").and_then(Value::as_array).expect("parts listed");
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].get("name").and_then(Value::as_str), Some("mesh"));
@@ -212,8 +218,10 @@ fn an_artifact_job_reaches_its_shim_and_its_parts_are_served_as_attachments() {
     assert_eq!(result.header("content-type").as_deref(), Some("model/gltf-binary"));
     assert_eq!(result.header("x-content-type-options").as_deref(), Some("nosniff"));
     assert!(result.header("content-disposition").unwrap_or_default().starts_with("attachment"));
+    assert_eq!(result.header("x-hypellm-model").as_deref(), Some("trellis"));
     let points = h.call("GET", &format!("/v1/jobs/{job}/result/points"), "");
     assert_eq!(points.body, ply);
+    assert_eq!(points.header("x-hypellm-model").as_deref(), Some("trellis"));
     assert_eq!(h.call("GET", &format!("/v1/jobs/{job}/result/nothing"), "").status, 404);
 
     // Every request to the shim carried the router's credential, and the

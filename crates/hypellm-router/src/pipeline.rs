@@ -69,6 +69,10 @@ impl EventSink for MonitoredSink<'_> {
         self.inner.admitted();
     }
 
+    fn dispatching(&mut self, model: &str) {
+        self.inner.dispatching(model);
+    }
+
     fn recovery_wait(&mut self) {
         self.inner.recovery_wait();
     }
@@ -1397,6 +1401,7 @@ fn execute_once(
         };
 
         // Every wait is behind it: what follows is upstream I/O.
+        sink.dispatching(&target.native_model);
         sink.wait_status(WaitStatus::Ready);
 
         // Recorded before dispatch: the request is bound to this family from

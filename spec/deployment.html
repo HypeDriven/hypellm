@@ -1191,6 +1191,13 @@ fleet_policy scope=host:spark idle_stop_ms=0   # never stop an idle model on thi
 <li><code>ready</code> is sent when the wait is over and the request is about to go upstream, only after a <code>waiting</code>. A request that never waited gets no status at all.</li>
 <li><strong>Cost of opting in:</strong> when the router would have withheld the response head (an alias with <code>recovery_wait_ms</code>), a status opens it, so a request that then fails — a queue timeout, a park reaching its deadline — gets the error in the stream instead of a <code>429</code> or <code>503</code>. A queue already full on arrival is still a <code>429</code> with <code>Retry-After</code>. For a key with a finite token budget the head stays withheld until the budget is reserved (§12.1), so that key's first wait for capacity is not reported.</li>
 </ul>
+<h3 id="which-model-answered">Which model answered</h3>
+<p>A response body's <code>model</code> echoes the alias the caller asked for. The <code>X-HypeLLM-Model</code> response header names what served it instead: the native model (<code>target … model=</code>) of the target that answered, after any failover.</p>
+<ul>
+<li><strong>Inference</strong> (<code>/v1/chat/completions</code>, <code>/v1/messages</code>, <code>/v1/responses</code>, <code>/v1/embeddings</code>, <code>/v1/rerank</code>): on every successful response, buffered or streamed. A stream's head is held until a target is about to be sent to and then opens with its first event or keepalive, so before then no keepalive is sent. An error names no model.</li>
+<li><strong>Jobs</strong>: <code>POST /v1/jobs</code>, <code>GET</code> and <code>DELETE /v1/jobs/{id}</code> and <code>/events</code> carry the alias until the job has succeeded and the serving target's native model after; <code>/result</code> and <code>/result/{part}</code> carry the serving model. <code>GET /v1/jobs</code> lists many jobs and carries none.</li>
+<li>The header names the target's configured native model, never the target id, so it does not reveal which machine served the request.</li>
+</ul>
 <h3 id="metrics-for-prometheus">Metrics for Prometheus</h3>
 <p><code>GET /metrics</code> serves the Prometheus text exposition. It is unauthenticated on
 the management listener, or on its own address with <code>settings metrics_listen=</code>

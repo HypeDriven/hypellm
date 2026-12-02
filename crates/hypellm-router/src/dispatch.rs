@@ -200,6 +200,14 @@ pub trait EventSink {
     /// "Streaming MUST reserve before HTTP headers are sent."
     fn admitted(&mut self) {}
 
+    /// An attempt is about to send upstream to a target serving `model`, the
+    /// target's configured native model.
+    ///
+    /// Called once per attempt, so after a failover before acceptance it is
+    /// called again with the next target's model. A sink that names the
+    /// serving model in its response head (`X-HypeLLM-Model`) keeps the latest.
+    fn dispatching(&mut self, _model: &str) {}
+
     /// The request is starting a configured wait for target recovery.
     ///
     /// A streaming sink uses this to mark its response head before opening it.

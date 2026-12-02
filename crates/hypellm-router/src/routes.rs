@@ -550,7 +550,7 @@ impl InferenceHandler {
         ) {
             Ok(view) => {
                 let payload = wire_json::to_string(&crate::jobs::job_body(&view));
-                write_json(writer, 202, &payload, request_id)?;
+                write_json(writer, 202, &payload, request_id, Some(&view.model))?;
                 Ok(Disposition::KeepAlive)
             }
             Err(refusal) => {
@@ -613,7 +613,8 @@ impl InferenceHandler {
             wire_json::Value::Array(views.iter().map(crate::jobs::job_body).collect()),
         );
         let payload = wire_json::to_string(&wire_json::Value::Object(root));
-        write_json(writer, 200, &payload, request_id)?;
+        // A list names many jobs, so no one model: the header is left off.
+        write_json(writer, 200, &payload, request_id, None)?;
         Ok(Disposition::KeepAlive)
     }
 
@@ -659,7 +660,7 @@ impl InferenceHandler {
             (Method::Get, "") => match jobs.get(&id, &principal.tenant, now) {
                 Some(view) => {
                     let payload = wire_json::to_string(&crate::jobs::job_body(&view));
-                    write_json(writer, 200, &payload, request_id)?;
+                    write_json(writer, 200, &payload, request_id, Some(&view.model))?;
                     Ok(Disposition::KeepAlive)
                 }
                 None => respond_error(writer, &not_found(), Some(request_id), protocol),
@@ -669,8 +670,11 @@ impl InferenceHandler {
                 // an identifier when the shim's status was parsed; this one
                 // only selects among those, so an unknown name is not found.
                 let name = part.strip_prefix("result/").unwrap_or_default();
+                let model = jobs.get(&id, &principal.tenant, now).map(|view| view.model);
                 match jobs.part(&id, &principal.tenant, Some(name), now) {
-                    Some((part, file)) => write_part(writer, &part, file, request_id),
+                    Some((part, file)) => {
+                        write_part(writer, &part, file, request_id, model.as_deref())
+                    }
                     None => respond_error(writer, &not_found(), Some(request_id), protocol),
                 }
             }
@@ -679,12 +683,12 @@ impl InferenceHandler {
                     return respond_error(writer, &not_found(), Some(request_id), protocol);
                 };
                 if let Some((part, file)) = jobs.part(&id, &principal.tenant, None, now) {
-                    return write_part(writer, &part, file, request_id);
+                    return write_part(writer, &part, file, request_id, Some(&view.model));
                 }
                 match jobs.result(&id, &principal.tenant, now) {
                     Some(bytes) => {
                         let payload = String::from_utf8(bytes).unwrap_or_default();
-                        write_json(writer, 200, &payload, request_id)?;
+                        write_json(writer, 200, &payload, request_id, Some(&view.model))?;
                         Ok(Disposition::KeepAlive)
                     }
                     // A job that has not finished is not an error and must not
@@ -714,7 +718,7 @@ impl InferenceHandler {
             ) {
                 Some(view) => {
                     let payload = wire_json::to_string(&crate::jobs::job_body(&view));
-                    write_json(writer, 200, &payload, request_id)?;
+                    write_json(writer, 200, &payload, request_id, Some(&view.model))?;
                     Ok(Disposition::KeepAlive)
                 }
                 None => respond_error(writer, &not_found(), Some(request_id), protocol),
@@ -765,6 +769,7 @@ impl InferenceHandler {
             .header("Content-Type", "text/event-stream")
             .and_then(|b| b.header("Cache-Control", "no-store"))
             .and_then(|b| b.header("X-Request-Id", &request_id.to_string()))
+            .map(|b| b.header_lossy(MODEL_HEADER, &view.model))
             .and_then(ResponseBuilder::finish_streaming)
             .map_err(|_| io::Error::other("response head"))?;
         writer.write(&head)?;
@@ -880,6 +885,7 @@ impl InferenceHandler {
             ),
         };
 
+        let model = served_model(state, &outcome);
         let bytes_before = writer.bytes_written();
         write_json_with_recovery(
             writer,
@@ -887,6 +893,7 @@ impl InferenceHandler {
             &payload,
             request.request_id,
             outcome.recovery_waited,
+            model.as_deref(),
         )?;
         state.admission.record_output_bytes(
             writer.bytes_written().saturating_sub(bytes_before),
@@ -906,10 +913,12 @@ impl InferenceHandler {
     ) -> io::Result<Disposition> {
         let state = &self.state;
 
-        // Normally the head opens before the first upstream byte. A finite key
-        // budget withholds it until admission (specification 12.1). Recovery
-        // also withholds it: otherwise an outage could not be answered with a
-        // real 503, and a recovered stream could not carry the held marker.
+        // The head is withheld until a target is about to be sent to, so it
+        // can name that target's model (`X-HypeLLM-Model`). A finite key
+        // budget withholds it until admission besides (specification 12.1).
+        // Recovery withholds it until output: otherwise an outage could not be
+        // answered with a real 503, and a recovered stream could not carry the
+        // held marker.
         let bytes_before = writer.bytes_written();
         let budgeted = principal
             .key_id
@@ -917,19 +926,13 @@ impl InferenceHandler {
             .is_some_and(|key| state.budgets.view(key).limit.is_some());
         let defer_for_recovery =
             !recovery_wait || !pipeline::recovery_budget(&state.config(), request).is_zero();
-        let pending_head = budgeted || defer_for_recovery;
-        if !pending_head {
-            let head = stream_response_head(request.request_id, false, report_status)?;
-            writer.write(&head)?;
-            writer.flush()?;
-        }
 
         let mut sink = StreamSink::new(
             request.clone(),
             writer,
             wall_seconds(state.clock.as_ref()),
             state.clock.as_ref(),
-            pending_head,
+            true,
             defer_for_recovery,
         );
         sink.report_status = report_status;
@@ -1033,6 +1036,8 @@ struct StreamSink<'a> {
     awaiting_admission: bool,
     /// The last status written, so an unchanged one is not repeated.
     last_status: Option<WaitStatus>,
+    /// The native model of the target last dispatched to, for the head.
+    model: Option<String>,
 }
 
 impl<'a> StreamSink<'a> {
@@ -1061,6 +1066,7 @@ impl<'a> StreamSink<'a> {
             report_status: false,
             awaiting_admission: false,
             last_status: None,
+            model: None,
         }
     }
 
@@ -1069,8 +1075,12 @@ impl<'a> StreamSink<'a> {
         if !self.pending_head {
             return Ok(());
         }
-        let Ok(head) = stream_response_head(self.request.request_id, self.recovery_held, self.report_status)
-        else {
+        let Ok(head) = stream_response_head(
+            self.request.request_id,
+            self.recovery_held,
+            self.report_status,
+            self.model.as_deref(),
+        ) else {
             self.closed = true;
             return Err(SinkClosed);
         };
@@ -1202,6 +1212,11 @@ impl EventSink for StreamSink<'_> {
         if self.defer_for_recovery && !self.recovery_held {
             return Ok(());
         }
+        // Nor does a keepalive open the head before a target is chosen: the
+        // head would go out without the model it is waiting to name.
+        if self.pending_head && self.model.is_none() && !self.recovery_held {
+            return Ok(());
+        }
         let mut comment = String::new();
         wire_sse::encode_keepalive(&mut comment);
         self.push(&comment)
@@ -1209,9 +1224,16 @@ impl EventSink for StreamSink<'_> {
 
     fn admitted(&mut self) {
         self.awaiting_admission = false;
-        // A failed write marks the sink closed; the next delivery reports it.
-        if !self.defer_for_recovery {
-            let _ = self.open();
+    }
+
+    /// Records the model the head will name. The head itself opens with the
+    /// first event or keepalive, so a failover before either names the target
+    /// that answered. Once open it cannot change: an opt-in wait status or a
+    /// recovery hold that opened it earlier leaves the header off, and a
+    /// failover after a keepalive leaves it naming the first target.
+    fn dispatching(&mut self, model: &str) {
+        if self.pending_head {
+            self.model = Some(model.to_owned());
         }
     }
 
@@ -1661,6 +1683,7 @@ fn stream_response_head(
     request_id: RequestId,
     recovery_held: bool,
     report_status: bool,
+    model: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let mut builder = ResponseBuilder::new(200)
         .header("Content-Type", "text/event-stream")
@@ -1678,9 +1701,28 @@ fn stream_response_head(
             .header("X-HypeLLM-Status", "1")
             .map_err(|_| io::Error::other("response head"))?;
     }
+    if let Some(model) = model {
+        builder = builder.header_lossy(MODEL_HEADER, model);
+    }
     builder
         .finish_streaming()
         .map_err(|_| io::Error::other("response head"))
+}
+
+/// Names the model a response came from: the serving target's native model,
+/// or for a job that has not run, the alias it was submitted for. Absent from
+/// errors and from responses that name no single model.
+pub(crate) const MODEL_HEADER: &str = "X-HypeLLM-Model";
+
+/// The native model of the target that served a successful outcome.
+fn served_model(state: &RouterState, outcome: &pipeline::Outcome) -> Option<String> {
+    let target = outcome.trace.chosen.as_ref()?;
+    state
+        .config()
+        .snapshot
+        .targets
+        .get(target)
+        .map(|t| t.native_model.clone())
 }
 
 fn write_json(
@@ -1688,8 +1730,9 @@ fn write_json(
     status: u16,
     payload: &str,
     request_id: RequestId,
+    model: Option<&str>,
 ) -> io::Result<()> {
-    write_json_with_recovery(writer, status, payload, request_id, false)
+    write_json_with_recovery(writer, status, payload, request_id, false, model)
 }
 
 fn write_json_with_recovery(
@@ -1698,6 +1741,7 @@ fn write_json_with_recovery(
     payload: &str,
     request_id: RequestId,
     recovery_held: bool,
+    model: Option<&str>,
 ) -> io::Result<()> {
     let mut builder = ResponseBuilder::new(status)
         .header("Content-Type", "application/json")
@@ -1707,6 +1751,9 @@ fn write_json_with_recovery(
         builder = builder
             .header("X-HypeLLM-Recovery", "held")
             .map_err(|_| io::Error::other("response head"))?;
+    }
+    if let Some(model) = model {
+        builder = builder.header_lossy(MODEL_HEADER, model);
     }
     let head = builder
         .finish_with_length(payload.len())
@@ -1727,6 +1774,7 @@ fn write_part(
     part: &crate::spool::SpooledPart,
     mut file: std::fs::File,
     request_id: RequestId,
+    model: Option<&str>,
 ) -> io::Result<Disposition> {
     use std::io::Read;
     let length = usize::try_from(part.bytes).map_err(|_| io::Error::other("part length"))?;
@@ -1736,6 +1784,10 @@ fn write_part(
         .and_then(|b| b.header("Content-Disposition", &disposition))
         .and_then(|b| b.header("X-Content-Type-Options", "nosniff"))
         .and_then(|b| b.header("X-Request-Id", &request_id.to_string()))
+        .map(|b| match model {
+            Some(model) => b.header_lossy(MODEL_HEADER, model),
+            None => b,
+        })
         .and_then(|b| b.finish_with_length(length))
         .map_err(|_| io::Error::other("response head"))?;
     writer.write(&head)?;

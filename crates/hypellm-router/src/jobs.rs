@@ -213,6 +213,9 @@ pub struct JobView {
     pub waiting_for: Option<&'static str>,
     /// An artifact job's parts, once it succeeded.
     pub parts: Vec<PartView>,
+    /// What `X-HypeLLM-Model` names: the alias the caller asked for, replaced
+    /// by the serving target's native model once the job has succeeded.
+    pub model: String,
 }
 
 /// One part of a succeeded artifact job, as a caller sees it.
@@ -603,6 +606,7 @@ impl JobStore {
                 class: priority,
                 waiting_for: Some("turn"),
                 parts: Vec::new(),
+                model: request.requested_model.as_str().to_owned(),
             };
             jobs.insert(
                 id.clone(),
@@ -1090,6 +1094,14 @@ impl JobStore {
         job.revision = self.revisions.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Record the native model of the target that served a job, before the
+    /// terminal state that publishes it.
+    fn served_by(&self, id: &JobId, model: &str) {
+        if let Some(job) = self.lock_jobs().get_mut(id) {
+            model.clone_into(&mut job.view.model);
+        }
+    }
+
     /// Record a succeeded artifact job's spooled parts.
     fn finish_parts(
         &self,
@@ -1524,6 +1536,15 @@ fn run_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, generation: 
             now,
         );
         return;
+    }
+    if outcome.error.is_none()
+        && let Some(model) = outcome
+            .trace
+            .chosen
+            .as_ref()
+            .and_then(|target| state.config().snapshot.targets.get(target).map(|t| t.native_model.clone()))
+    {
+        jobs.served_by(&work.id, &model);
     }
     if let (None, Some(output)) = (&outcome.error, run_output) {
         jobs.finish_parts(&work.id, output.parts, output.spooled_bytes, now_wall, now);
