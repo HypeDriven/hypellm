@@ -1561,4 +1561,40 @@ alias id=a targets=t
                     && e.reason == hypellm_core::decision::ExclusionReason::DeniedByPolicy)
         );
     }
+
+    #[test]
+    fn a_retired_alias_name_redirects_to_the_alias_that_lists_it() {
+        let text = FULL.replace(
+            "alias id=code-fast targets=local:qwen",
+            "alias id=code-fast targets=local:qwen formerly=fast,cheap",
+        );
+        let c = load_ok(&text);
+        let fast = AliasId::new("fast").unwrap();
+        assert_eq!(c.alias_redirects.get(&fast).map(AliasId::as_str), Some("code-fast"));
+        assert_eq!(c.alias_redirects.len(), 2);
+        assert!(!c.snapshot.aliases.contains_key(&fast), "a retired name is not an alias");
+    }
+
+    #[test]
+    fn a_retired_name_that_is_still_an_alias_is_refused() {
+        let text = FULL.replace(
+            "alias id=code-fast targets=local:qwen",
+            "alias id=code-fast targets=local:qwen formerly=code-premium",
+        );
+        assert!(codes(&load_err(&text)).contains(&"redirect_conflict"));
+    }
+
+    #[test]
+    fn a_retired_name_claimed_by_two_aliases_is_refused() {
+        let text = FULL
+            .replace(
+                "alias id=code-fast targets=local:qwen",
+                "alias id=code-fast targets=local:qwen formerly=old",
+            )
+            .replace(
+                "alias id=code-premium targets=",
+                "alias id=code-premium formerly=old targets=",
+            );
+        assert!(codes(&load_err(&text)).contains(&"redirect_conflict"));
+    }
 }

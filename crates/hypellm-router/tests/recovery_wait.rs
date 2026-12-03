@@ -234,3 +234,145 @@ fn a_synchronous_request_survives_a_forty_minute_gpu_node_cold_start() {
         0
     );
 }
+
+/// A router whose only target the probe has found unreachable since `t=0`,
+/// on a test clock.
+fn router_down_since_zero(
+    wait_ms: u64,
+    extra_settings: &str,
+) -> (
+    hypellm_router::testing::TestRouter,
+    FakeUpstream,
+    std::sync::Arc<hypellm_core::time::TestClock>,
+) {
+    use hypellm_core::health::{BreakerConfig, HealthRegistry};
+    use std::sync::Arc;
+    let upstream = FakeUpstream::start(CannedResponse::json(200, OK_BODY));
+    let text = config(upstream.address.port(), wait_ms)
+        .replace("max_attempts=3", &format!("max_attempts=3 {extra_settings}"));
+    let mut router = router_with_config(&upstream, &text);
+    let clock = Arc::new(hypellm_core::time::TestClock::new());
+    let health = Arc::new(HealthRegistry::new(clock.clone(), BreakerConfig::DEFAULT));
+    let target = hypellm_core::ids::TargetId::new("local:model").unwrap();
+    health.record_probe(&target, false);
+    health.record_probe(&target, false);
+    let state = Arc::get_mut(&mut router.state).unwrap();
+    state.clock = clock.clone();
+    state.health = health;
+    (router, upstream, clock)
+}
+
+fn far_deadline(router: &hypellm_router::testing::TestRouter) -> CanonicalRequest {
+    let mut request = request();
+    request.limits.deadline = hypellm_core::time::Deadline::after(
+        router.state.clock.as_ref(),
+        std::time::Duration::from_secs(3_600),
+    );
+    request
+}
+
+#[test]
+fn an_outage_older_than_its_recovery_wait_is_refused_at_once_with_a_retry_hint() {
+    use hypellm_core::time::Clock;
+    let (router, upstream, clock) = router_down_since_zero(60_000, "");
+    // Down for longer than the alias's whole recovery wait.
+    clock.advance(60_001);
+    let before = clock.now_millis();
+    let outcome = pipeline::execute(
+        &router.state,
+        &far_deadline(&router),
+        &[],
+        PermissionSet::empty(),
+        &mut Collect::default(),
+    );
+    let error = outcome.error.expect("refused");
+    assert_eq!(clock.now_millis(), before, "it must not have waited at all");
+    assert_eq!(error.retry_after_secs, Some(60));
+    assert!(!outcome.recovery_waited);
+    assert_eq!(upstream.served(), 0);
+    let outlived = Labels::new()
+        .with(LabelName::Outcome, "outlived")
+        .with(LabelName::Alias, "test-alias");
+    assert_eq!(
+        router.state.telemetry.metrics.counter_value(names::RECOVERY_WAITS, &outlived),
+        Some(1)
+    );
+}
+
+#[test]
+fn an_outage_younger_than_its_recovery_wait_is_still_waited_out() {
+    // The control: the same outage a moment earlier is waited for.
+    use hypellm_core::time::Clock;
+    let (router, _upstream, clock) = router_down_since_zero(60_000, "");
+    clock.advance(30_000);
+    let before = clock.now_millis();
+    let outcome = pipeline::execute(
+        &router.state,
+        &far_deadline(&router),
+        &[],
+        PermissionSet::empty(),
+        &mut Collect::default(),
+    );
+    assert!(!outcome.is_success());
+    assert!(outcome.recovery_waited, "it must have waited");
+    assert!(clock.now_millis() >= before + 60_000);
+}
+
+#[test]
+fn one_alias_cannot_hold_every_recovery_waiter() {
+    let (router, upstream, _clock) =
+        router_down_since_zero(60_000, "max_recovery_waiters_per_alias=2");
+    // Two requests for this alias are already waiting.
+    router
+        .state
+        .recovery_waiters_by_alias
+        .lock()
+        .unwrap()
+        .insert(AliasId::new("test-alias").unwrap(), 2);
+    let outcome = pipeline::execute(
+        &router.state,
+        &far_deadline(&router),
+        &[],
+        PermissionSet::empty(),
+        &mut Collect::default(),
+    );
+    assert!(!outcome.is_success());
+    assert!(!outcome.recovery_waited, "a third waiter for one alias is refused");
+    assert_eq!(upstream.served(), 0);
+    assert_eq!(
+        router.state.recovery_waiters.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the router-wide place it took is given back"
+    );
+    let refused = Labels::new()
+        .with(LabelName::Outcome, "refused")
+        .with(LabelName::Alias, "test-alias");
+    assert_eq!(
+        router.state.telemetry.metrics.counter_value(names::RECOVERY_WAITS, &refused),
+        Some(1)
+    );
+}
+
+#[test]
+fn waiters_for_another_alias_leave_this_one_its_places() {
+    // The control: the same occupancy, on a different alias, does not refuse.
+    let (router, _upstream, _clock) =
+        router_down_since_zero(60_000, "max_recovery_waiters_per_alias=2");
+    router
+        .state
+        .recovery_waiters_by_alias
+        .lock()
+        .unwrap()
+        .insert(AliasId::new("other-alias").unwrap(), 2);
+    let outcome = pipeline::execute(
+        &router.state,
+        &far_deadline(&router),
+        &[],
+        PermissionSet::empty(),
+        &mut Collect::default(),
+    );
+    assert!(outcome.recovery_waited, "it must have waited");
+    let by_alias = router.state.recovery_waiters_by_alias.lock().unwrap();
+    assert_eq!(by_alias.get(&AliasId::new("test-alias").unwrap()), None, "its place is returned");
+    assert_eq!(by_alias.get(&AliasId::new("other-alias").unwrap()), Some(&2));
+}

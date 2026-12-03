@@ -255,6 +255,21 @@
 <td>Rely on the client's own timer for that case, or give interactive keys no token limit.</td>
 </tr>
 <tr>
+<td>Outlived outages after a restart</td>
+<td>How long a target has been unreachable is counted from when this router process first found it so; it is not persisted. After a restart, requests for an alias whose models are already gone wait out one full recovery wait again before being refused at once.</td>
+<td>Give a stopped model's provider <code>recovery_wait_ms=0</code>, or remove its alias, when it is stopped on purpose.</td>
+</tr>
+<tr>
+<td>Load hints</td>
+<td>The <code>Retry-After: 5</code> on a capacity refusal is a fixed hint, not an estimate of when a slot frees. <code>Prefer: respond-async</code> is honoured on non-streamed <code>/v1/chat/completions</code> only; <code>/v1/messages</code> and <code>/v1/responses</code> answer synchronously, because a job's result is a chat completion.</td>
+<td>Callers that can wait should use <code>/v1/jobs</code>, or send <code>Prefer: respond-async</code> on chat completions.</td>
+</tr>
+<tr>
+<td>Retired alias names</td>
+<td>A name listed in <code>formerly=</code> takes the current alias's sampler settings, not those its own record had: a retired alias that set <code>dry_multiplier=0</code> loses it unless the current alias sets it too.</td>
+<td>Send <code>dry_multiplier</code> per request, or set it on the current alias.</td>
+</tr>
+<tr>
 <td><code>X-HypeLLM-Model</code> on early stream heads</td>
 <td>A stream's head can open before a target is chosen — an <code>X-HypeLLM-Status</code> wait comment or a recovery hold opens it — and then carries no <code>X-HypeLLM-Model</code>. A head opened by a keepalive while the first target is silent still names that target if the request then fails over before acceptance.</td>
 <td>Omit <code>X-HypeLLM-Status</code> on requests that need the header. The failover case needs a target silent past the keepalive interval and then refusing; the request's decision trace names the target that served it.</td>

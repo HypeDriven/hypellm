@@ -620,6 +620,18 @@ management listeners differ, so both are given.</p>
 <td><code>pipeline::PARK_SLICE</code>, the request's <code>Deadline</code></td>
 </tr>
 <tr>
+<td>Failed runs one job may retry</td>
+<td>3, backing off 5 s doubling, within its deadline; only a server error, dropped connection, timeout or rate limit after acceptance</td>
+<td>—</td>
+<td><code>jobs::MAX_JOB_RETRIES</code></td>
+</tr>
+<tr>
+<td>Recovery waiters per alias</td>
+<td>32</td>
+<td><code>settings max_recovery_waiters_per_alias</code></td>
+<td><code>RouterState::recovery_waiters_by_alias</code></td>
+</tr>
+<tr>
 <td>Governance refusals one job may have</td>
 <td>16, backing off 1 s doubling to 60 s, within its deadline; a wait for a slot or a start is not one</td>
 <td>—</td>

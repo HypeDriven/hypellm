@@ -628,6 +628,18 @@ directions they arrive as data in the error, never as a redirect:</p>
 <p>A streamed request that cannot be funded gets the same <code>402</code> and JSON body, not
 an event stream. The same key works again as soon as it is credited; nothing
 needs to be reissued.</p>
+<p>A <code>429</code> for want of capacity carries <code>Retry-After: 5</code>. A <code>503</code> for a model
+that has been unreachable longer than its recovery wait carries
+<code>Retry-After: 60</code>: it is most likely stopped, not restarting.</p>
+<p><strong>Rather not wait?</strong> Send <code>Prefer: respond-async</code> on a non-streamed
+<code>/v1/chat/completions</code> request and, where the router runs jobs, it is queued as
+a job instead: the answer is <code>202</code> with the job's body, <code>Location: /v1/jobs/&lt;id&gt;</code>
+and <code>Preference-Applied: respond-async</code>. Collect the result from <code>/result</code> as for
+any job. Without jobs, on a stream, or on another endpoint, the preference is
+ignored and the request is answered as usual.</p>
+<p><strong>Retired model names.</strong> A model name an operator has retired keeps working
+when the configuration lists it under the alias that replaced it. The request
+is served by that alias, and the response's <code>model</code> is the current name.</p>
 <p>The router already fails over between eligible targets, applies its own
 deadlines and runs circuit breakers. A client that retries aggressively on top
 of that adds load to a router that is already shedding it. Exponential backoff,
@@ -783,6 +795,14 @@ its deadline rather than failing. While it is queued, <code>waiting_for</code> s
 <tr>
 <td><code>backoff</code></td>
 <td>the fleet refused to start its model for now, and it will try again after <code>eta_ms</code></td>
+</tr>
+<tr>
+<td><code>recovery</code></td>
+<td>the machine serving its model is unreachable; it tries again every two seconds until the machine answers or its deadline passes</td>
+</tr>
+<tr>
+<td><code>retry</code></td>
+<td>a run failed after the service accepted it (a server error or dropped connection), and it will run again after <code>eta_ms</code>; at most three times, and never for a fault in the request itself</td>
 </tr>
 </tbody>
 </table></div>

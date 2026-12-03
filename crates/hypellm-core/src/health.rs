@@ -188,6 +188,9 @@ pub struct ProbeStatus {
     pub last_probe_wall_ms: u64,
     /// Monotonic time the target was last restored, for the ramp.
     restored_at_ms: Option<u64>,
+    /// Monotonic time the probe last concluded the target unreachable, while
+    /// it still is.
+    unreachable_since_ms: Option<u64>,
 }
 
 impl ProbeStatus {
@@ -199,7 +202,14 @@ impl ProbeStatus {
             last_ok: true,
             last_probe_wall_ms: 0,
             restored_at_ms: None,
+            unreachable_since_ms: None,
         }
+    }
+
+    /// How long the probe has found the target unreachable, if it does now.
+    #[must_use]
+    pub fn unreachable_for_ms(&self, now_ms: u64) -> Option<u64> {
+        self.unreachable_since_ms.map(|since| now_ms.saturating_sub(since))
     }
 
     /// Fold one probe outcome in, returning the new state if it changed.
@@ -214,6 +224,7 @@ impl ProbeStatus {
             {
                 self.state = ProbeState::Reachable;
                 self.restored_at_ms = Some(now_ms);
+                self.unreachable_since_ms = None;
                 return Some(ProbeState::Reachable);
             }
         } else {
@@ -224,6 +235,7 @@ impl ProbeStatus {
             {
                 self.state = ProbeState::Unreachable;
                 self.restored_at_ms = None;
+                self.unreachable_since_ms = Some(now_ms);
                 return Some(ProbeState::Unreachable);
             }
         }

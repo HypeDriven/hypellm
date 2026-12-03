@@ -52,6 +52,39 @@ pub(crate) fn wall_seconds(clock: &dyn Clock) -> u64 {
 
 // Leave the normal execution allowance after a machine has recovered. Applied
 // once at HTTP admission; pipeline callers' explicit deadlines stay unchanged.
+/// How long a job may take, queueing included: the larger of the job
+/// retention and the ordinary request deadline.
+fn job_patience(config: &hypellm_config::ValidatedConfig) -> Duration {
+    Duration::from_millis(
+        config
+            .settings
+            .job_retention_ms
+            .max(config.settings.default_deadline_ms),
+    )
+}
+
+/// Whether the client asked for `Prefer: respond-async` (RFC 7240). The
+/// header may list several preferences, each possibly with parameters.
+fn prefers_async(head: &RequestHead) -> bool {
+    head.headers.get("prefer").is_some_and(|value| {
+        value.split(',').any(|preference| {
+            preference
+                .split(';')
+                .next()
+                .is_some_and(|token| token.trim().eq_ignore_ascii_case("respond-async"))
+        })
+    })
+}
+
+/// Route a retired alias name (`alias … formerly=`) as the alias that
+/// replaced it. Done once, straight after parsing, so authorization, routing,
+/// usage and logs all see the current name and never the retired one.
+fn redirect_alias(config: &hypellm_config::ValidatedConfig, request: &mut CanonicalRequest) {
+    if let Some(current) = config.alias_redirects.get(&request.requested_model) {
+        request.requested_model = current.clone();
+    }
+}
+
 fn allow_recovery(config: &hypellm_config::ValidatedConfig, request: &mut CanonicalRequest) {
     let wait =
         u64::try_from(pipeline::recovery_budget(config, request).as_millis()).unwrap_or(u64::MAX);
@@ -306,9 +339,10 @@ impl InferenceHandler {
             .headers
             .get("x-hypellm-recovery-wait")
             .is_none_or(|value| value.trim() != "0");
-        let request = match parsed {
+        let mut request = match parsed {
             Ok(mut request) => {
                 request.operation = operation;
+                redirect_alias(&config, &mut request);
                 if recovery_wait {
                     allow_recovery(&config, &mut request);
                 }
@@ -324,6 +358,25 @@ impl InferenceHandler {
             crate::protocol::enforce_document_limits(&request, &context.document_limits)
         {
             return respond_error(writer, &error, Some(request_id), protocol);
+        }
+
+        // `Prefer: respond-async` (RFC 7240) turns a buffered chat completion
+        // into a job: the caller gets `202` and the job's `Location` at once,
+        // rather than holding a connection through a long admission queue. A
+        // preference, so a router without jobs, a stream, or another dialect
+        // answers synchronously as before.
+        if protocol == ClientProtocol::OpenAiChat
+            && !request.stream.enabled
+            && prefers_async(head)
+            && let Some(jobs) = state.jobs()
+        {
+            request.limits.deadline = Deadline::after(state.clock.as_ref(), job_patience(&config));
+            if recovery_wait {
+                allow_recovery(&config, &mut request);
+            }
+            return self.accept_job(
+                writer, principal, request_id, protocol, &config, jobs, request, None, true,
+            );
         }
 
         if request.stream.enabled {
@@ -392,12 +445,7 @@ impl InferenceHandler {
         // legitimately eligible (specification-extension 7.3): the caller is
         // not holding a socket, so minutes are affordable. It is still a
         // configured ceiling rather than a caller's number.
-        let patience = Duration::from_millis(
-            config
-                .settings
-                .job_retention_ms
-                .max(config.settings.default_deadline_ms),
-        );
+        let patience = job_patience(&config);
         let context = ParseContext {
             request_id,
             tenant: principal.tenant.clone(),
@@ -429,7 +477,8 @@ impl InferenceHandler {
                 Err(error) => return respond_error(writer, &error, Some(request_id), protocol),
             },
         };
-        if let Some((request, spec, asked)) = artifact {
+        if let Some((mut request, spec, asked)) = artifact {
+            redirect_alias(&config, &mut request);
             if !jobs.runs_artifacts() {
                 let error = RouterError::new(
                     ErrorCode::InvalidRequest,
@@ -484,6 +533,7 @@ impl InferenceHandler {
                 jobs,
                 request,
                 Some(spec),
+                false,
             );
         }
 
@@ -492,6 +542,7 @@ impl InferenceHandler {
             Err(error) => return respond_error(writer, &error, Some(request_id), protocol),
         };
         request.operation = Operation::Chat;
+        redirect_alias(&config, &mut request);
         allow_recovery(&config, &mut request);
         // A job's result is collected whole from `/result`. Streaming it to a
         // connection that has already been released is not a thing that can
@@ -506,7 +557,7 @@ impl InferenceHandler {
         }
         let _ = head;
 
-        self.accept_job(writer, principal, request_id, protocol, &config, jobs, request, None)
+        self.accept_job(writer, principal, request_id, protocol, &config, jobs, request, None, false)
     }
 
     /// Queue a parsed job and answer `202`, or say why not.
@@ -524,6 +575,7 @@ impl InferenceHandler {
         jobs: &crate::jobs::JobStore,
         request: CanonicalRequest,
         artifact: Option<crate::protocol::job::ArtifactSpec>,
+        preference_applied: bool,
     ) -> io::Result<Disposition> {
         let state = &self.state;
         // Stamped now, as admission would resolve it for this caller: a policy
@@ -550,7 +602,24 @@ impl InferenceHandler {
         ) {
             Ok(view) => {
                 let payload = wire_json::to_string(&crate::jobs::job_body(&view));
-                write_json(writer, 202, &payload, request_id, Some(&view.model))?;
+                let location = format!("/v1/jobs/{}", view.id.as_str());
+                let mut builder = ResponseBuilder::new(202)
+                    .header("Content-Type", "application/json")
+                    .and_then(|b| b.header("X-Request-Id", &request_id.to_string()))
+                    .and_then(|b| b.header("Location", &location))
+                    .map_err(|_| io::Error::other("response head"))?
+                    .header_lossy(MODEL_HEADER, &view.model);
+                if preference_applied {
+                    builder = builder
+                        .header("Preference-Applied", "respond-async")
+                        .map_err(|_| io::Error::other("response head"))?;
+                }
+                let head = builder
+                    .finish_with_length(payload.len())
+                    .map_err(|_| io::Error::other("response head"))?;
+                writer.write(&head)?;
+                writer.write(payload.as_bytes())?;
+                writer.flush()?;
                 Ok(Disposition::KeepAlive)
             }
             Err(refusal) => {

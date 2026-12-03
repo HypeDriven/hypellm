@@ -57,9 +57,15 @@ struct Harness {
 
 impl Harness {
     fn start(script: ShimScript) -> Self {
+        Self::start_with(script, config)
+    }
+
+    /// As [`Harness::start`], with the configuration built from the shim's
+    /// port by `text`.
+    fn start_with(script: ShimScript, text: impl Fn(u16) -> String) -> Self {
         let shim = SimulatedShim::start(script);
         let upstream = FakeUpstream::start(CannedResponse::json(200, "{}"));
-        let router = router_with_config(&upstream, &config(shim.address.port()));
+        let router = router_with_config(&upstream, &text(shim.address.port()));
         let clock: Arc<dyn Clock> = Arc::clone(&router.state.clock);
         let server = Server::bind("127.0.0.1:0", ServerConfig::inference(), clock).unwrap();
         let address = server.local_addr().unwrap();
@@ -344,4 +350,54 @@ fn a_cancelled_job_tells_its_shim_and_fetches_nothing() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!h.shim.log().iter().any(|l| l.contains("/parts/")), "a cancelled job fetched parts");
+}
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn view_of(h: &Harness, job: &str) -> Value {
+    h.call("GET", &format!("/v1/jobs/{job}"), "").json()
+}
+
+#[test]
+fn a_job_for_a_shim_that_is_down_waits_for_it_by_default() {
+    // The shim's provider sets no `recovery_wait_ms`: an unreachable shim is
+    // waited out for the job's patience rather than failing it.
+    let h = Harness::start_with(ShimScript::succeeding(Vec::new()), |_| config(closed_port()));
+    let job = h.submit(&mesh_job());
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = view_of(&h, &job);
+        if view.get("waiting_for").and_then(Value::as_str) == Some("recovery") {
+            assert_eq!(view.get("state").and_then(Value::as_str), Some("queued"));
+            break;
+        }
+        assert_ne!(view.get("state").and_then(Value::as_str), Some("failed"), "{view:?}");
+        assert!(Instant::now() < until, "the job never began waiting: {view:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn an_explicit_zero_recovery_wait_still_fails_a_job_for_a_shim_that_is_down() {
+    let h = Harness::start_with(ShimScript::succeeding(Vec::new()), |_| {
+        config(closed_port()).replace("credential=cred_shim", "credential=cred_shim recovery_wait_ms=0")
+    });
+    let job = h.submit(&mesh_job());
+    let view = h.wait_terminal(&job);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("failed"), "{view:?}");
+}
+
+#[test]
+fn a_shim_that_fails_a_run_gets_the_job_run_again() {
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]);
+    script.fail_with = Some("internal");
+    script.fail_times = Some(1);
+    let h = Harness::start(script);
+    let job = h.submit(&mesh_job());
+    let view = h.wait_terminal(&job);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
+    assert_eq!(h.shim.submits().len(), 2, "the failed run was not retried");
 }

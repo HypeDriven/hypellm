@@ -33,7 +33,7 @@ use hypellm_core::canonical::CanonicalRequest;
 use hypellm_core::decision::{Attempt, AttemptOutcome, DecisionTrace, ExclusionReason};
 use hypellm_core::error::{ErrorCode, RouterError};
 use hypellm_core::event::CanonicalEvent;
-use hypellm_core::ids::{GroupId, KeyId, TargetId};
+use hypellm_core::ids::{AliasId, GroupId, KeyId, TargetId};
 use hypellm_core::policy::RoutingContext;
 use hypellm_core::target::ProviderFamily;
 use hypellm_core::time::Deadline;
@@ -224,6 +224,18 @@ pub fn execute_for_key_with_recovery(
     if budget.is_zero() {
         return first;
     }
+    if outage_outlived(state, &config, request, budget) {
+        record_recovery(state, request, "outlived");
+        let mut outcome = first;
+        outcome.error = Some(
+            RouterError::new(
+                ErrorCode::NoEligibleTarget,
+                "every model behind this alias has been unreachable for longer than its recovery wait",
+            )
+            .with_retry_after(OUTLIVED_RETRY_AFTER_SECS),
+        );
+        return outcome;
+    }
     await_recovery(
         state,
         &config,
@@ -399,6 +411,53 @@ pub(crate) fn recovery_budget(
     Duration::from_millis(longest)
 }
 
+/// The `Retry-After` on a refusal for want of capacity.
+const CAPACITY_RETRY_AFTER_SECS: u32 = 5;
+
+/// The `Retry-After` on a refusal for an outage that outlived its recovery
+/// wait: long enough not to invite a retry loop, short enough that a caller
+/// notices a model started again within a minute.
+const OUTLIVED_RETRY_AFTER_SECS: u32 = 60;
+
+/// How long a queued job waits out an outage of its alias's targets.
+///
+/// The providers' `recovery_wait_ms` where any is set; otherwise, when a
+/// target is a job shim whose record leaves it unset, the job's whole
+/// patience. A job holds no connection while it waits, so the bound that makes
+/// an interactive wait short does not apply; the job's own deadline still ends
+/// it. An explicit `recovery_wait_ms=0` keeps failing at once.
+pub(crate) fn job_recovery_budget(
+    config: &hypellm_config::ValidatedConfig,
+    request: &CanonicalRequest,
+) -> Duration {
+    let configured = recovery_budget(config, request);
+    if !configured.is_zero() {
+        return configured;
+    }
+    let snapshot = &config.snapshot;
+    let defaults_to_patience = snapshot
+        .aliases
+        .get(&request.requested_model)
+        .into_iter()
+        .flat_map(|alias| alias.permitted_targets.iter())
+        .filter_map(|id| snapshot.targets.get(id))
+        .filter_map(|target| snapshot.providers.get(&target.provider_id))
+        .any(|provider| {
+            provider.family == hypellm_core::target::ProviderFamily::Job
+                && !config.recovery_wait_explicit.contains(&provider.id)
+        });
+    if defaults_to_patience {
+        Duration::from_millis(
+            config
+                .settings
+                .job_retention_ms
+                .max(config.settings.default_deadline_ms),
+        )
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Whether a failed outcome is "every model is down" rather than a refusal.
 ///
 /// Only an outage is worth waiting out: nothing reached the client, at least
@@ -494,6 +553,11 @@ fn await_recovery(
         record_recovery(state, request, "refused");
         return first;
     }
+    if !enter_alias_recovery(state, config, &request.requested_model) {
+        state.recovery_waiters.fetch_sub(1, Ordering::SeqCst);
+        record_recovery(state, request, "refused");
+        return first;
+    }
 
     let clock = state.clock.as_ref();
     let until = Deadline::after(clock, budget).min(request.limits.deadline);
@@ -541,10 +605,76 @@ fn await_recovery(
         delay = delay.saturating_mul(2).min(MAX_DELAY);
     };
     pending.leave();
+    leave_alias_recovery(state, &request.requested_model);
     state.recovery_waiters.fetch_sub(1, Ordering::SeqCst);
     record_recovery(state, request, result);
     outcome.recovery_waited = true;
     outcome
+}
+
+/// Take one of an alias's recovery-waiter places, if it has one free.
+fn enter_alias_recovery(
+    state: &RouterState,
+    config: &hypellm_config::ValidatedConfig,
+    alias: &AliasId,
+) -> bool {
+    let limit = config.settings.max_recovery_waiters_per_alias;
+    let Ok(mut by_alias) = state.recovery_waiters_by_alias.lock() else {
+        return false;
+    };
+    let count = by_alias.entry(alias.clone()).or_insert(0);
+    if limit != 0 && *count >= limit {
+        if *count == 0 {
+            by_alias.remove(alias);
+        }
+        return false;
+    }
+    *count = count.saturating_add(1);
+    true
+}
+
+/// Give back what [`enter_alias_recovery`] took, exactly once.
+fn leave_alias_recovery(state: &RouterState, alias: &AliasId) {
+    let mut by_alias = state
+        .recovery_waiters_by_alias
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(count) = by_alias.get_mut(alias) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            by_alias.remove(alias);
+        }
+    }
+}
+
+/// Whether every target of the request's alias has been unreachable to the
+/// liveness probe for longer than `budget`.
+///
+/// A wait that long has already been given to the requests that came before:
+/// a machine back from a reboot answers well within it. Past it, the models
+/// were most likely stopped on purpose, and holding every new caller for the
+/// whole budget only turns a fast refusal into a slow one. A target the probe
+/// does not watch — a fleet deployment, or with probing off — never counts as
+/// outlived, so those keep waiting as before.
+fn outage_outlived(
+    state: &RouterState,
+    config: &hypellm_config::ValidatedConfig,
+    request: &CanonicalRequest,
+    budget: Duration,
+) -> bool {
+    let Some(alias) = config.snapshot.aliases.get(&request.requested_model) else {
+        return false;
+    };
+    let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    let now = state.clock.now_millis();
+    !alias.permitted_targets.is_empty()
+        && alias.permitted_targets.iter().all(|target| {
+            state
+                .health
+                .probe_status(target)
+                .and_then(|status| status.unreachable_for_ms(now))
+                .is_some_and(|down| down >= budget_ms)
+        })
 }
 
 /// Whether a failed request should park for a cold model (specification 26.10).
@@ -1790,10 +1920,14 @@ fn no_candidate_error(
         .iter()
         .any(|e| e.reason == ExclusionReason::CapacityExhausted)
     {
+        // A hint, not a promise: a slot frees when a generation ends, which is
+        // seconds for most. A caller who would rather not retry can send
+        // `Prefer: respond-async` and be queued as a job instead.
         return RouterError::new(
             ErrorCode::CapacityExhausted,
             "no target has capacity for this request",
-        );
+        )
+        .with_retry_after(CAPACITY_RETRY_AFTER_SECS);
     }
 
     RouterError::new(

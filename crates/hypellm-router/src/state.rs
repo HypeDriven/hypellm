@@ -529,6 +529,11 @@ pub struct RouterState {
     /// Requests waiting right now for an unreachable provider to recover.
     /// Bounded by `settings max_recovery_waiters`.
     pub recovery_waiters: std::sync::atomic::AtomicU32,
+    /// The same, per alias. Bounded by `settings max_recovery_waiters_per_alias`;
+    /// an alias leaves the map when its last waiter does, so it holds at most
+    /// the configured aliases.
+    pub recovery_waiters_by_alias:
+        std::sync::Mutex<std::collections::BTreeMap<hypellm_core::ids::AliasId, u32>>,
     /// Requests parked waiting for a cold model to be started for them.
     ///
     /// Bounded by `settings max_parked_requests` (specification 26.10).

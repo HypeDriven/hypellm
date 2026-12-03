@@ -254,6 +254,15 @@ struct Job {
 /// Passes refused by fleet governance one job may make before it fails.
 pub const MAX_JOB_ATTEMPTS: u32 = 16;
 
+/// Runs one job may retry after failing past acceptance, before the failure
+/// is its answer. Small, because each one may have spent minutes of
+/// accelerator time; a fault that survives three retries is not transient.
+pub const MAX_JOB_RETRIES: u32 = 3;
+
+/// The first retry's backoff, doubling per retry: a shim that crashed needs
+/// longer to come back than a governance refusal needs to clear.
+const FIRST_RETRY_BACKOFF_MS: u64 = 5_000;
+
 /// The first governance backoff, doubling per pass.
 const FIRST_REQUEUE_BACKOFF_MS: u64 = 1_000;
 
@@ -304,6 +313,8 @@ struct Entry {
     work: Arc<Work>,
     /// Passes refused by fleet governance so far.
     attempts: u32,
+    /// Runs that failed after the upstream accepted them, and were retried.
+    retries: u32,
     /// Not to be tried before this, on the router's monotonic clock.
     not_before_ms: u64,
     /// One recovery window per consecutive outage, never renewed by a retry.
@@ -435,6 +446,10 @@ enum Wait {
     Recovery,
     /// Refused by fleet governance. An attempt, and a backoff.
     Backoff,
+    /// A run failed after the upstream accepted it, for a reason another run
+    /// may not meet: a server error, a dropped connection, a timeout. A retry,
+    /// and a backoff.
+    Retry,
 }
 
 impl Wait {
@@ -444,6 +459,7 @@ impl Wait {
             Self::Activation => "activation",
             Self::Recovery => "recovery",
             Self::Backoff => "backoff",
+            Self::Retry => "retry",
         }
     }
 }
@@ -664,6 +680,7 @@ impl JobStore {
                     artifact: terms.artifact,
                 }),
                 attempts: 0,
+                retries: 0,
                 not_before_ms: 0,
                 recovery_until_ms: None,
                 trying: false,
@@ -987,6 +1004,11 @@ impl JobStore {
                 entry.blocked_in = None;
                 entry.not_before_ms = now_ms.saturating_add(backoff_ms);
             }
+            Wait::Retry => {
+                entry.retries = entry.retries.saturating_add(1);
+                entry.blocked_in = None;
+                entry.not_before_ms = now_ms.saturating_add(backoff_ms);
+            }
         }
         drop(queue);
 
@@ -995,7 +1017,7 @@ impl JobStore {
             if job.view.state.is_terminal() {
                 return Ok(());
             }
-            let eta = if matches!(wait, Wait::Backoff | Wait::Recovery) {
+            let eta = if matches!(wait, Wait::Backoff | Wait::Recovery | Wait::Retry) {
                 backoff_ms
             } else {
                 0
@@ -1012,6 +1034,14 @@ impl JobStore {
             }
         }
         Ok(())
+    }
+
+    /// Failed runs this job has retried.
+    fn retries(&self, id: &JobId) -> u32 {
+        self.lock_queue()
+            .iter()
+            .find(|e| e.work.id == *id)
+            .map_or(0, |e| e.retries)
     }
 
     /// Governance refusals this job has had, for its next backoff.
@@ -1428,19 +1458,26 @@ fn run_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, generation: 
 
     // A shim that ran out of memory, has not loaded its model, or a spool with
     // no room: the job waits and tries again, as for a governance refusal.
-    let recovery_budget = pipeline::recovery_budget(&state.config(), &work.request);
+    let recovery_budget = pipeline::job_recovery_budget(&state.config(), &work.request);
     let raw_wait = if !recovery_budget.is_zero() && pipeline::awaits_recovery(&outcome) {
         Some(Wait::Recovery)
     } else if run_output.as_ref().is_some_and(|o| o.waits_for_capacity) && !outcome.is_success() {
         Some(Wait::Backoff)
+    } else if let Some(wait) = wait_of(&outcome) {
+        Some(wait)
+    } else if retries_run(&outcome) {
+        Some(Wait::Retry)
     } else {
-        wait_of(&outcome)
+        None
     };
     let cancelled = work.cancelled.load(Ordering::SeqCst);
     // A job that was still only waiting when its patience ran out failed for
     // that reason, whatever the last pass happened to be refused for.
+    // A failed run is not a wait: past its deadline it reports its own
+    // failure rather than impatience.
+    let out_of_time = work.request.limits.deadline.is_expired(clock);
     let expired_waiting =
-        raw_wait.is_some() && !cancelled && work.request.limits.deadline.is_expired(clock);
+        raw_wait.is_some_and(|w| w != Wait::Retry) && !cancelled && out_of_time;
     let recovery_remaining = if raw_wait == Some(Wait::Recovery) {
         jobs.recovery_remaining(
             &work.id,
@@ -1450,20 +1487,30 @@ fn run_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, generation: 
     } else {
         u64::MAX
     };
-    let wait = raw_wait.filter(|_| !cancelled && !expired_waiting && recovery_remaining > 0);
+    let wait = raw_wait.filter(|w| {
+        !cancelled && !expired_waiting && recovery_remaining > 0 && !(*w == Wait::Retry && out_of_time)
+    });
     if let Some(wait) = wait {
-        let attempts = match wait {
-            Wait::Backoff => jobs.attempts(&work.id).saturating_add(1),
-            Wait::Slot | Wait::Activation | Wait::Recovery => 0,
+        let retries = jobs.retries(&work.id);
+        let allowed = match wait {
+            Wait::Backoff => jobs.attempts(&work.id).saturating_add(1) < MAX_JOB_ATTEMPTS,
+            Wait::Retry => retries < MAX_JOB_RETRIES,
+            Wait::Slot | Wait::Activation | Wait::Recovery => true,
         };
-        if attempts < MAX_JOB_ATTEMPTS {
+        let attempts = if wait == Wait::Backoff { jobs.attempts(&work.id).saturating_add(1) } else { 0 };
+        if allowed {
             let newly_parked = if wait == Wait::Activation && !parked {
                 park(state, &work.request.requested_model, work.priority)
             } else {
                 None
             };
+            if wait == Wait::Retry {
+                count_retry(state, &work.request);
+            }
             let backoff = if wait == Wait::Recovery {
                 2_000.min(recovery_remaining)
+            } else if wait == Wait::Retry {
+                FIRST_RETRY_BACKOFF_MS.saturating_mul(1_u64 << retries.min(8))
             } else {
                 requeue_backoff_ms(attempts)
             }
@@ -1632,6 +1679,45 @@ pub(crate) fn release_parked(
     };
     fleet.unpark_alias(alias, class);
     fleet.unpark(capability);
+}
+
+/// Whether a failed run may be run again: it failed after the upstream
+/// accepted it, for a reason a later run need not meet — a server error, a
+/// dropped connection, a timeout, a rate limit. A job's output is private to
+/// the job until it succeeds, so a second run splices nothing (specification
+/// 6.5 forbids splicing only client-visible output). The request's own faults
+/// (invalid input, a context overflow, a content filter, a credential
+/// refusal) and a reply the router refused for its content (a protocol
+/// violation: a part of the wrong type or length) would be met again, so they
+/// fail the job at once.
+fn retries_run(outcome: &pipeline::Outcome) -> bool {
+    use hypellm_core::event::UpstreamErrorClass as Class;
+    if outcome.is_success() {
+        return false;
+    }
+    matches!(
+        outcome.trace.attempts.last().map(|a| a.outcome),
+        Some(
+            AttemptOutcome::FailedAfterAcceptance(
+                Class::Connection | Class::Timeout | Class::ServerError | Class::RateLimited
+            ) | AttemptOutcome::FailedAfterOutput(
+                Class::Connection | Class::Timeout | Class::ServerError | Class::RateLimited
+            )
+        )
+    )
+}
+
+/// Count a job run queued again after a failure, by alias.
+fn count_retry(state: &RouterState, request: &CanonicalRequest) {
+    let labels = match pipeline::alias_label(state, request) {
+        Some(alias) => hypellm_telemetry::Labels::one(hypellm_telemetry::LabelName::Alias, alias),
+        None => hypellm_telemetry::Labels::default(),
+    };
+    state.telemetry.count(
+        hypellm_telemetry::names::JOB_RETRIES,
+        "Job runs that failed after acceptance and were queued to run again, by alias.",
+        &labels,
+    );
 }
 
 /// Count a job whose patience ran out before it finished, by class: the
@@ -1943,6 +2029,73 @@ alias id=healthy targets=healthy:model\n", upstream.address.port());
         assert_eq!(view(&router, &id).state, JobState::Failed);
         assert_eq!(upstream.served(), 0);
         assert!(router.state.jobs().unwrap().lock_queue().is_empty());
+    }
+
+    /// A router on a test clock whose one target answers `responses` in turn.
+    fn sequenced(responses: Vec<CannedResponse>) -> (TestRouter, FakeUpstream, Arc<TestClock>) {
+        let upstream = FakeUpstream::start_sequence(responses);
+        let mut router = router_with_config(&upstream, &default_config_text(upstream.address.port()));
+        let clock = Arc::new(TestClock::new());
+        let state = Arc::get_mut(&mut router.state).unwrap();
+        state.clock = clock.clone();
+        state.health = Arc::new(HealthRegistry::new(clock.clone(), BreakerConfig::DEFAULT));
+        (router, upstream, clock)
+    }
+
+    /// Accepted, then a stream that reports a server error: a failure after
+    /// acceptance that says nothing about the request.
+    fn broken() -> CannedResponse {
+        CannedResponse::event_stream(&[r#"{"error":{"message":"the server crashed","type":"server_error"}}"#])
+    }
+
+    #[test]
+    fn a_run_that_fails_after_acceptance_is_run_again_rather_than_failing_the_job() {
+        let (router, upstream, clock) = sequenced(vec![broken(), CannedResponse::json(200, OK)]);
+        let id = submit(&router, "test-alias");
+        pass(&router);
+        let waiting = view(&router, &id);
+        assert_eq!(waiting.state, JobState::Queued, "{waiting:?}");
+        assert_eq!(waiting.waiting_for, Some("retry"));
+        clock.advance(FIRST_RETRY_BACKOFF_MS);
+        pass(&router);
+        assert_eq!(view(&router, &id).state, JobState::Succeeded);
+        assert_eq!(upstream.served(), 2);
+        let retried = hypellm_telemetry::Labels::one(hypellm_telemetry::LabelName::Alias, "test-alias");
+        assert_eq!(
+            router.state.telemetry.metrics.counter_value(hypellm_telemetry::names::JOB_RETRIES, &retried),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_run_that_keeps_failing_ends_the_job_after_its_retries() {
+        let mut responses: Vec<CannedResponse> = (0..=MAX_JOB_RETRIES).map(|_| broken()).collect();
+        responses.push(CannedResponse::json(200, OK));
+        let (router, upstream, clock) = sequenced(responses);
+        let id = submit(&router, "test-alias");
+        for retry in 0..MAX_JOB_RETRIES {
+            pass(&router);
+            assert_eq!(view(&router, &id).state, JobState::Queued, "retry {retry}");
+            clock.advance(FIRST_RETRY_BACKOFF_MS << retry);
+        }
+        pass(&router);
+        assert_eq!(view(&router, &id).state, JobState::Failed);
+        assert_eq!(upstream.served(), u64::from(MAX_JOB_RETRIES) + 1);
+        assert!(router.state.jobs().unwrap().lock_queue().is_empty());
+    }
+
+    #[test]
+    fn a_request_the_upstream_rejects_is_not_run_again() {
+        // The control: the request's own fault, which another run would meet
+        // again, ends the job at once.
+        let (router, upstream, _clock) = sequenced(vec![
+            CannedResponse::json(400, r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#),
+            CannedResponse::json(200, OK),
+        ]);
+        let id = submit(&router, "test-alias");
+        pass(&router);
+        assert_eq!(view(&router, &id).state, JobState::Failed);
+        assert_eq!(upstream.served(), 1);
     }
 
     #[test]

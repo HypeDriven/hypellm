@@ -127,6 +127,10 @@ pub struct Settings {
     /// waiting existed: each waiter holds a connection, and an outage must not
     /// be able to occupy all of them.
     pub max_recovery_waiters: u32,
+    /// How many of those may wait on one alias. An alias whose models are
+    /// gone for good must not hold every waiter, or an outage elsewhere finds
+    /// none left. Zero means only the router-wide bound applies.
+    pub max_recovery_waiters_per_alias: u32,
     /// How many requests may be parked at once waiting for a cold model to be
     /// started for them (specification 26.10). Past it, a request that would
     /// park fails over as it did before parking existed. Like a recovery
@@ -383,6 +387,7 @@ impl Default for Settings {
             queue_timeout_ms: 5_000,
             default_target_queued: 32,
             max_recovery_waiters: 256,
+            max_recovery_waiters_per_alias: 32,
             max_parked_requests: 256,
             max_connections: 0,
             quota_partitions: 0,
@@ -808,6 +813,13 @@ pub struct ValidatedConfig {
     /// exactly as before, because a target with no deployment record is
     /// classified `Unmanaged` and the fleet has nothing to say about it.
     pub fleet: std::sync::Arc<hypellm_fleet::model::FleetConfig>,
+    /// Retired alias names, each to the alias that now serves it (`alias …
+    /// formerly=`). A request naming a key is routed, authorized and logged as
+    /// its value; the retired name is never an alias of its own.
+    pub alias_redirects: BTreeMap<AliasId, AliasId>,
+    /// Providers whose record sets `recovery_wait_ms`, zero included. A job
+    /// shim that does not waits out an outage for the job's whole patience.
+    pub recovery_wait_explicit: BTreeSet<ProviderId>,
     /// The canonical text this was built from.
     pub canonical: String,
     /// Digest of the canonical text.
@@ -1046,7 +1058,9 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
 
     let aliases_list = collect(document, "alias", &mut errors, build_alias);
     let mut aliases: BTreeMap<AliasId, Alias> = BTreeMap::new();
-    for (alias, position) in aliases_list {
+    let mut formerly: Vec<(AliasId, AliasId, Position)> = Vec::new();
+    for (alias, former, position) in aliases_list {
+        formerly.extend(former.into_iter().map(|old| (old, alias.id.clone(), position)));
         if aliases.contains_key(&alias.id) {
             errors.push(ConfigError::new(
                 "duplicate_id",
@@ -1086,6 +1100,29 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
             }
         }
         aliases.insert(alias.id.clone(), alias);
+    }
+
+    // A retired name redirects to exactly one alias, and is not itself an
+    // alias: either would make the name mean two models.
+    let mut alias_redirects: BTreeMap<AliasId, AliasId> = BTreeMap::new();
+    for (old, current, position) in formerly {
+        if aliases.contains_key(&old) {
+            errors.push(ConfigError::new(
+                "redirect_conflict",
+                format!("'{old}' is an alias, so alias '{current}' cannot also list it in `formerly`"),
+                position,
+            ));
+            continue;
+        }
+        if let Some(existing) = alias_redirects.get(&old) {
+            errors.push(ConfigError::new(
+                "redirect_conflict",
+                format!("'{old}' is listed in `formerly` by both '{existing}' and '{current}'"),
+                position,
+            ));
+            continue;
+        }
+        alias_redirects.insert(old, current);
     }
 
     let bindings_list = collect(document, "binding", &mut errors, build_binding);
@@ -1619,6 +1656,13 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
         egress_profiles,
         machines,
         target_memory,
+        alias_redirects,
+        recovery_wait_explicit: document
+            .of_kind("provider")
+            .filter(|r| r.has("recovery_wait_ms"))
+            .filter_map(|r| r.get("id"))
+            .filter_map(|id| ProviderId::new(id).ok())
+            .collect(),
         canonical,
         digest,
     })
@@ -1851,6 +1895,10 @@ fn build_settings(document: &Document) -> Result<Settings, ConfigError> {
         queue_timeout_ms: f.u64_field("queue_timeout_ms", d.queue_timeout_ms)?,
         default_target_queued: f.u32_field("default_target_queued", d.default_target_queued)?,
         max_recovery_waiters: f.u32_field("max_recovery_waiters", d.max_recovery_waiters)?,
+        max_recovery_waiters_per_alias: f.u32_field(
+            "max_recovery_waiters_per_alias",
+            d.max_recovery_waiters_per_alias,
+        )?,
         max_parked_requests: f.u32_field("max_parked_requests", d.max_parked_requests)?,
         max_connections: f.u64_field("max_connections", d.max_connections)?,
         quota_partitions: f.u32_field("quota_partitions", d.quota_partitions)?,
@@ -2605,8 +2653,14 @@ fn build_effort_multipliers(
     Ok(multipliers)
 }
 
-fn build_alias(f: &Fields<'_>) -> Result<(Alias, Position), ConfigError> {
+fn build_alias(f: &Fields<'_>) -> Result<(Alias, Vec<AliasId>, Position), ConfigError> {
     let id = id_field!(f, "id", AliasId)?;
+    let mut formerly = Vec::new();
+    for old in f.list_field("formerly") {
+        formerly.push(AliasId::new(old).map_err(|e| {
+            f.error("invalid_identifier", format!("former alias '{old}' is invalid: {e}"))
+        })?);
+    }
     let mut permitted_targets = Vec::new();
     for t in f.list_field("targets") {
         permitted_targets.push(TargetId::new(t).map_err(|e| {
@@ -2651,6 +2705,7 @@ fn build_alias(f: &Fields<'_>) -> Result<(Alias, Position), ConfigError> {
             description: f.opt_str("description").map(str::to_owned),
             llamacpp_sampling,
         },
+        formerly,
         f.position(),
     ))
 }

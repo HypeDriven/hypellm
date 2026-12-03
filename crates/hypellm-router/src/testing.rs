@@ -654,6 +654,7 @@ pub fn router_with_config(_upstream: &FakeUpstream, config_text: &str) -> TestRo
         fleet: std::sync::OnceLock::new(),
         admin_fleet: hypellm_admin_api::FleetSlot::default(),
         recovery_waiters: std::sync::atomic::AtomicU32::new(0),
+        recovery_waiters_by_alias: std::sync::Mutex::default(),
         parked_requests: std::sync::atomic::AtomicU32::new(0),
         enrollment_offers: Arc::new(crate::fleet::EnrollmentOfferer::new(
             Arc::clone(&enrollments),
@@ -738,6 +739,8 @@ pub struct ShimScript {
     pub polls_before_done: u32,
     /// `Some(error)` fails the job with it instead of succeeding.
     pub fail_with: Option<&'static str>,
+    /// How many jobs `fail_with` fails before jobs succeed; `None`, every one.
+    pub fail_times: Option<u32>,
     /// What a succeeded job produced.
     pub parts: Vec<ShimPart>,
 }
@@ -752,6 +755,7 @@ impl ShimScript {
             job_id: "sim_0001".to_owned(),
             polls_before_done: 2,
             fail_with: None,
+            fail_times: None,
             parts,
         }
     }
@@ -764,6 +768,7 @@ struct ShimState {
     polls: u32,
     cancelled: bool,
     refusals_left: Vec<(u16, &'static str)>,
+    failed: u32,
 }
 
 /// A job shim speaking the protocol over a real socket, scripted.
@@ -934,7 +939,11 @@ fn shim_reply(
             if state.polls <= script.polls_before_done {
                 return json(200, r#"{"state":"running","progress_permille":500,"eta_ms":1000}"#);
             }
-            if let Some(error) = script.fail_with {
+            if let Some(error) = script.fail_with
+                && script.fail_times.is_none_or(|times| state.failed < times)
+            {
+                state.failed = state.failed.saturating_add(1);
+                state.polls = 0;
                 return json(200, &format!(r#"{{"state":"failed","error":"{error}"}}"#));
             }
             let parts: Vec<String> = script

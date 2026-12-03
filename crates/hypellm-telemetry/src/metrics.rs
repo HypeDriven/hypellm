@@ -867,6 +867,9 @@ pub mod names {
     /// Jobs whose patience ran out before they finished, by priority class
     /// (orchestration §11.9).
     pub const JOBS_EXPIRED_WAITING: &str = "hypellm_jobs_expired_waiting_total";
+    /// Job runs that failed after the upstream accepted them and were queued
+    /// to run again, by alias.
+    pub const JOB_RETRIES: &str = "hypellm_job_retries_total";
 }
 
 /// Buckets for a rate in tokens per second.

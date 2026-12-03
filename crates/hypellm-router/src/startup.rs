@@ -977,6 +977,7 @@ impl Router {
             fleet: std::sync::OnceLock::new(),
             admin_fleet: hypellm_admin_api::FleetSlot::default(),
             recovery_waiters: std::sync::atomic::AtomicU32::new(0),
+            recovery_waiters_by_alias: std::sync::Mutex::default(),
         parked_requests: std::sync::atomic::AtomicU32::new(0),
             enrollment_offers: Arc::new(crate::fleet::EnrollmentOfferer::new(
                 Arc::clone(&enrollments),

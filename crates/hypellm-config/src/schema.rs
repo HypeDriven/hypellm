@@ -98,6 +98,7 @@ pub const SCHEMAS: &[Schema] = &[
             "max_job_part_bytes",
             "max_job_spool_bytes",
             "max_recovery_waiters",
+            "max_recovery_waiters_per_alias",
             "max_parked_requests",
             "target_probe_interval_ms",
             "target_probe_timeout_ms",
@@ -179,7 +180,14 @@ pub const SCHEMAS: &[Schema] = &[
     Schema {
         kind: "alias",
         required: &["id", "targets"],
-        optional: &["family_failover", "description", "capability", "dry_multiplier", "repeat_penalty"],
+        optional: &[
+            "family_failover",
+            "description",
+            "capability",
+            "dry_multiplier",
+            "repeat_penalty",
+            "formerly",
+        ],
         singleton: false,
     },
     Schema {

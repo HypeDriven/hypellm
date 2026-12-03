@@ -544,6 +544,8 @@ fn a_target_with_no_queue_still_refuses_immediately() {
     let _ = first.join().expect("first thread");
     let b = second.join().expect("second thread");
     assert_eq!(b.status, 429, "expected an immediate refusal, got:\n{}", b.body);
+    // A refusal for want of capacity says when to try again.
+    assert_eq!(b.header("retry-after"), Some("5"), "{:?}", b.head);
 }
 
 #[test]
@@ -1272,6 +1274,76 @@ binding id=default scope=tenant:acme model=* prefer=local:first,local:second
         "recovered"
     );
     assert_eq!(harness.upstream.served(), 2, "the router should have retried");
+}
+
+// -- Retired alias names -----------------------------------------------------
+
+#[test]
+fn a_retired_alias_name_is_served_by_the_alias_that_replaced_it() {
+    let upstream = FakeUpstream::start(chat_completion_response());
+    let config = default_config_text(upstream.address.port()).replace(
+        "alias id=test-alias targets=local:model",
+        "alias id=test-alias formerly=old-alias targets=local:model",
+    );
+    let router = router_with_config(&upstream, &config);
+    let harness = Harness::start(upstream, router);
+    let body = CHAT_BODY.replace("test-alias", "old-alias");
+    let response = harness.request("POST", "/v1/chat/completions", &body, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    // The current name is what the caller is told answered, and what is logged.
+    assert_eq!(response.json().field_str("model").unwrap(), "test-alias");
+    assert_eq!(harness.upstream.served(), 1);
+}
+
+#[test]
+fn a_name_that_was_never_an_alias_is_still_not_found() {
+    // The control: only a name an alias lists is redirected.
+    let upstream = FakeUpstream::start(chat_completion_response());
+    let config = default_config_text(upstream.address.port()).replace(
+        "alias id=test-alias targets=local:model",
+        "alias id=test-alias formerly=old-alias targets=local:model",
+    );
+    let harness = Harness::start(upstream, router_with_config(&FakeUpstream::start(chat_completion_response()), &config));
+    let body = CHAT_BODY.replace("test-alias", "never-an-alias");
+    let response = harness.request("POST", "/v1/chat/completions", &body, true);
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(harness.upstream.served(), 0);
+}
+
+// -- Prefer: respond-async ---------------------------------------------------
+
+#[test]
+fn a_chat_completion_that_prefers_async_is_queued_as_a_job() {
+    let harness = Harness::default(chat_completion_response());
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: router.test\r\nContent-Type: application/json\r\n\
+         Connection: close\r\nAuthorization: Bearer {}\r\nPrefer: wait=10, respond-async\r\n\
+         Content-Length: {}\r\n\r\n{CHAT_BODY}",
+        harness.router.api_key,
+        CHAT_BODY.len()
+    );
+    let accepted = harness.raw(&raw);
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    assert_eq!(accepted.header("preference-applied"), Some("respond-async"));
+    let job_id = accepted.json().field_str("job_id").unwrap().to_owned();
+    assert_eq!(accepted.header("location"), Some(format!("/v1/jobs/{job_id}").as_str()));
+    // Nothing was sent upstream while the caller held the connection.
+    assert_eq!(harness.upstream.served(), 0);
+
+    drain_jobs(&harness.router);
+    let result = harness.request("GET", &format!("/v1/jobs/{job_id}/result"), "", true);
+    assert_eq!(result.status, 200, "{}", result.body);
+    assert!(result.body.contains("chat.completion"), "{}", result.body);
+}
+
+#[test]
+fn a_chat_completion_without_the_preference_is_answered_synchronously() {
+    // The control: the same request with no `Prefer` is answered in place.
+    let harness = Harness::default(chat_completion_response());
+    let response = harness.request("POST", "/v1/chat/completions", CHAT_BODY, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("preference-applied"), None);
+    assert_eq!(harness.upstream.served(), 1);
 }
 
 // -- X-HypeLLM-Model ---------------------------------------------------------

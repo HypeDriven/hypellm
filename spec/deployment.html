@@ -1156,11 +1156,23 @@ actually waited carries <code>X-HypeLLM-Recovery: held</code>. An ordinary slow 
 has no such header. Streaming headers are withheld when recovery is possible so
 the same marker and fail-fast status apply before a <code>200</code> is committed.</li>
 <li><strong>How many:</strong> at most <code>settings max_recovery_waiters</code> (default 256) wait at
-once. Past that, a request fails at once, because each waiter holds a
-connection worker. Jobs stay in their bounded queue with <code>waiting_for=recovery</code>,
+once, and at most <code>settings max_recovery_waiters_per_alias</code> (default 32; <code>0</code> for no
+per-alias bound) for any one alias, so an alias whose models are gone cannot
+take every place from an outage elsewhere. Past either, a request fails at once,
+because each waiter holds a connection worker. Jobs stay in their bounded queue with <code>waiting_for=recovery</code>,
 retry every two seconds, and hold no worker between attempts. Outage retries
 do not consume the fleet governance attempt limit, and the recovery window is
 not renewed on each retry.</li>
+<li><strong>An outage that outlived its wait:</strong> when the liveness probe has found every
+target of the alias unreachable for longer than the alias's recovery wait, a new
+request is refused at once with <code>503</code> and <code>Retry-After: 60</code> rather than held
+for the whole wait; <code>hypellm_recovery_waits_total</code> counts it as <code>outlived</code>.
+Targets the probe does not watch (fleet deployments, or with probing off) never
+count as outlived.</li>
+<li><strong>Jobs:</strong> a job shim's provider (<code>family=job</code>) that does not set
+<code>recovery_wait_ms</code> waits out an outage for the job's whole patience, since a
+queued job holds no connection. An explicit <code>recovery_wait_ms=0</code> still fails
+its jobs at once.</li>
 <li>It is set per provider (one machine's endpoint) and editable from the
 dashboard's Machines panel.</li>
 </ul>
@@ -1238,7 +1250,7 @@ the management listener, or on its own address with <code>settings metrics_liste
 </tr>
 <tr>
 <td><code>hypellm_recovery_waits_total{alias,outcome}</code></td>
-<td>Outage waits ended <code>recovered</code>, <code>failed</code>, <code>expired</code>, <code>client_gone</code> or <code>refused</code></td>
+<td>Outage waits ended <code>recovered</code>, <code>failed</code>, <code>expired</code>, <code>client_gone</code> or <code>refused</code>, and requests refused at once as <code>outlived</code></td>
 <td></td>
 </tr>
 <tr>
@@ -1250,6 +1262,11 @@ the management listener, or on its own address with <code>settings metrics_liste
 <td><code>hypellm_fleet_schedule_decisions_total{host,outcome}</code></td>
 <td>Churn-aware scheduling (router specification §26.11): activations that went <code>ranked</code> or <code>starving</code> ahead of others, ones deferred as <code>outranked</code> or <code>warm_demand</code>, and jobs taken out of submission order, <code>job_by_class</code>, <code>job_by_share</code>, <code>job_reordered</code> or <code>job_starving</code> (no <code>host</code> label)</td>
 <td><code>sum by (outcome) (rate(hypellm_fleet_schedule_decisions_total[15m]))</code></td>
+</tr>
+<tr>
+<td><code>hypellm_job_retries_total{alias}</code></td>
+<td>Job runs that failed after the upstream accepted them (server error, dropped connection, timeout, rate limit) and were queued to run again. A job retries at most 3 times, backing off 5, 10 and 20 s</td>
+<td><code>sum by (alias) (increase(hypellm_job_retries_total[1h]))</code></td>
 </tr>
 <tr>
 <td><code>hypellm_jobs_expired_waiting_total{class}</code></td>
@@ -1439,7 +1456,7 @@ records appear in.</p>
 <tbody>
 <tr>
 <td><code>settings</code></td>
-<td><code>fleet_enabled</code>, <code>max_documents_per_request</code>, <code>max_document_bytes</code>, <code>max_inline_document_bytes</code>, <code>default_document_token_estimate</code>, <code>activation_effort_headroom_ms</code></td>
+<td><code>max_recovery_waiters_per_alias</code>, <code>fleet_enabled</code>, <code>max_documents_per_request</code>, <code>max_document_bytes</code>, <code>max_inline_document_bytes</code>, <code>default_document_token_estimate</code>, <code>activation_effort_headroom_ms</code></td>
 </tr>
 <tr>
 <td><code>tenant</code></td>
@@ -1447,7 +1464,7 @@ records appear in.</p>
 </tr>
 <tr>
 <td><code>alias</code></td>
-<td><code>capability</code>, <code>dry_multiplier</code>, <code>repeat_penalty</code> (llama.cpp only; see <a href="#alias-sampler-settings-llamacpp">Repetition samplers</a>)</td>
+<td><code>capability</code>, <code>dry_multiplier</code>, <code>repeat_penalty</code> (llama.cpp only; see <a href="#alias-sampler-settings-llamacpp">Repetition samplers</a>), <code>formerly</code> (retired names this alias answers for; a request naming one is routed, authorized and logged under the current name, and the response says the current name. A name may be retired into one alias only, and not while it is still an alias)</td>
 </tr>
 <tr>
 <td><code>target</code></td>
