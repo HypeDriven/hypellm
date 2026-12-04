@@ -189,6 +189,7 @@ checks that what the service returned is the media type the part declares.</p>
 <tr><td><code>comfy_yue.py</code></td><td><code>text-to-music</code></td><td>ComfyUI with YuE2: a fixed graph, <code>POST /prompt</code>, <code>/history</code>, <code>/view</code></td><td>prompt (the style); <code>duration_ms</code> (≤ 6 min), <code>seed</code>, <code>steps</code>; option <code>lyrics</code></td><td><code>audio.flac</code></td></tr>
 <tr><td><code>gradio_h3.py</code></td><td><code>audio-to-video</code></td><td>MiniMax-H3 Gradio app, and its prompt conditioner</td><td>prompt; input <code>audio</code>, optional <code>keyframe</code>; <code>duration_ms</code> (2–6 s at 1080p), <code>steps</code>, <code>seed</code>; option <code>resolution</code></td><td><code>video.mp4</code></td></tr>
 <tr><td><code>kimodo.py</code></td><td><code>text-to-motion</code></td><td>Kimodo's text encoder; the motion model runs in the shim's container</td><td>prompt; <code>duration_ms</code> (≤ 10 s per sentence), <code>seed</code>, <code>steps</code>; options <code>bvh</code>, <code>postprocess</code></td><td><code>motion.npz</code>, <code>motion.bvh</code></td></tr>
+<tr><td><code>moss.py</code></td><td><code>text-to-sfx</code></td><td>MOSS-SoundEffect v2 HTTP API, <code>POST /generate</code>, which answers with the WAV itself</td><td>prompt; <code>duration_ms</code> (1–30 s), <code>steps</code> (≤ 100), <code>seed</code>; options <code>cfg_scale</code>, <code>sigma_shift</code></td><td><code>sfx.wav</code> (48 kHz mono)</td></tr>
 </tbody>
 </table></div>
 <p>Nothing a caller sends becomes a URL, a path, a node, a file name or a model name on
@@ -214,8 +215,9 @@ does, against fake services on loopback that record what they are sent: that a p
 option the service cannot honour sends nothing, that each service status lands on the
 right exit code, that a reply naming a file elsewhere is not fetched and a redirect is not
 followed, that a ComfyUI cancel removes only its own prompt, that H3's conditioning is
-written under the app's cache key and reused, and that Kimodo's prompt stays one argument
-in an environment the backend builds rather than inherits.</p>
+written under the app's cache key and reused, that Kimodo's prompt stays one argument
+in an environment the backend builds rather than inherits, and that MOSS is sent only the
+prompt and bounded numbers and writes nothing that is not a WAV.</p>
 <h2 id="what-it-does-not-do">What it does not do</h2>
 <ul>
 <li>It runs one job at a time and queues nothing; the router's job queue does the waiting.</li>

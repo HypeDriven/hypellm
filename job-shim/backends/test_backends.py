@@ -493,6 +493,70 @@ class KimodoCase(Case):
 
 
 # --------------------------------------------------------------------------
+# MOSS-SoundEffect
+# --------------------------------------------------------------------------
+
+
+class MossCase(Case):
+    def moss(self, status: int = 200, audio: bytes = WAV) -> FakeService:
+        def route(method: str, path: str, body: bytes) -> Reply:
+            if (method, path) != ("POST", "/generate"):
+                return json_reply({"detail": "not found"}, 404)
+            if status != 200:
+                return json_reply({"detail": "no"}, status)
+            return 200, {"Content-Type": "audio/wav", "X-Seed": str(json.loads(body)["seed"])}, audio
+        return self.fake(route)
+
+    def test_only_the_prompt_and_bounded_numbers_are_sent_and_the_wav_is_written(self) -> None:
+        service = self.moss()
+        job = self.job(prompt="  glass shattering on tile  ", params={"duration_ms": 2500, "steps": 30, "seed": 7},
+                       options={"cfg_scale": 4.5, "sigma_shift": 3})
+        self.assertEqual(job.run("moss.py", service.url), 0)
+        (_, _, body), = service.sent("POST", "/generate")
+        self.assertEqual(json.loads(body), {"prompt": "glass shattering on tile", "duration_s": 2.5, "steps": 30,
+                                            "seed": 7, "cfg_scale": 4.5, "sigma_shift": 3})
+        self.assertEqual(job.outputs(), {"sfx.wav": WAV})
+
+    def test_whole_seconds_go_as_an_integer_and_an_unset_seed_is_fresh(self) -> None:
+        service = self.moss()
+        for _ in range(2):
+            self.assertEqual(self.job(prompt="thunder", params={"duration_ms": 30_000}).run("moss.py", service.url), 0)
+        sent = [json.loads(body) for _, _, body in service.sent("POST", "/generate")]
+        self.assertEqual([type(s["duration_s"]) for s in sent], [int, int])
+        self.assertEqual(sent[0]["duration_s"], 30)
+        self.assertEqual(sent[0]["steps"], 50)
+        self.assertNotEqual(sent[0]["seed"], sent[1]["seed"])
+
+    def test_a_param_or_option_the_service_cannot_honour_sends_nothing(self) -> None:
+        service = self.moss()
+        for kwargs in (
+            {"prompt": "   "},
+            {"params": {"width": 512}},
+            {"params": {"duration_ms": 30_001}},
+            {"params": {"duration_ms": 999}},
+            {"params": {"steps": 101}},
+            {"options": {"cfg_scale": 21}},
+            {"options": {"model": "moss-v1"}},
+        ):
+            kwargs.setdefault("prompt", "a door creaks")
+            job = self.job(**kwargs)
+            self.assertEqual(job.run("moss.py", service.url), 65, kwargs)
+        self.assertEqual(service.sent(), [])
+
+    def test_a_services_status_maps_onto_the_shims_exit_codes(self) -> None:
+        for status, code in ((503, 75), (429, 75), (422, 65), (500, 70)):
+            job = self.job(prompt="rain")
+            self.assertEqual(job.run("moss.py", self.moss(status=status).url), code, status)
+            self.assertEqual(job.outputs(), {})
+
+    def test_bytes_that_are_not_a_wav_are_not_written(self) -> None:
+        for audio in (FLAC, b'{"detail":"ok"}'):
+            job = self.job(prompt="rain")
+            self.assertEqual(job.run("moss.py", self.moss(audio=audio).url), 70)
+            self.assertEqual(job.outputs(), {})
+
+
+# --------------------------------------------------------------------------
 # Shared
 # --------------------------------------------------------------------------
 
