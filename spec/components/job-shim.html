@@ -112,7 +112,9 @@ be a regular file — not a link — inside the job's output directory and withi
 <code>max_part_bytes</code>. Anything else fails the job, and nothing undeclared is served.</li>
 <li><strong>Closed vocabularies.</strong> A command signals <code>invalid_input</code> by exiting 65 and
 <code>out_of_memory</code> by exiting 75; any other failure is <code>internal</code>. The router waits and
-retries on <code>out_of_memory</code> and fails the job on the rest.</li>
+retries on <code>out_of_memory</code> and <code>not_ready</code>, without counting either against the
+shim's health; it runs a job whose run failed <code>internal</code> again, up to three times, and
+fails it on <code>invalid_input</code>.</li>
 <li><strong>Bounded.</strong> Request bodies, inputs (four), connections, one job running at a
 time — a second submit is <code>503 not_ready</code> — a job's wall time, 64 retained jobs, and
 part sizes. A failed or cancelled job's files are removed at once, a succeeded one's

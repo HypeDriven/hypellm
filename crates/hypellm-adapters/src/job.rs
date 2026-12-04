@@ -210,11 +210,18 @@ impl ShimError {
     }
 
     /// The router's class for it.
+    ///
+    /// Out of memory and not ready are a full service, not a failing one: a
+    /// shim runs one job at a time and says `not_ready` while it does. They
+    /// are a capacity refusal, like a 429, so they are retried and do not
+    /// count against the target's health; counting them would open the
+    /// circuit on a healthy shim whenever jobs queue behind it.
     #[must_use]
     pub const fn class(self) -> UpstreamErrorClass {
         match self {
             Self::InvalidInput => UpstreamErrorClass::InvalidRequest,
-            Self::OutOfMemory | Self::NotReady | Self::Internal => UpstreamErrorClass::ServerError,
+            Self::OutOfMemory | Self::NotReady => UpstreamErrorClass::RateLimited,
+            Self::Internal => UpstreamErrorClass::ServerError,
         }
     }
 }

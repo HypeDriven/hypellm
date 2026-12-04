@@ -1831,6 +1831,11 @@ fn execute_once(
                     provider_code: failure.provider_code.clone(),
                     output: progress.output,
                 });
+                if !failure.client_cancelled
+                    && let Some(attempt) = trace.attempts.last()
+                {
+                    log_failed_attempt(state, request, attempt);
+                }
 
                 state.telemetry.count(
                     hypellm_telemetry::names::UPSTREAM_ERRORS,
@@ -2216,6 +2221,36 @@ pub fn record_completion(
     };
 
     state.telemetry.log(&event);
+}
+
+/// One failed attempt, as it happens.
+///
+/// `request.completed` describes only the attempt a request ended on, and a
+/// job pass that finds its shim busy and puts the job back completes nothing,
+/// so without this an attempt that failed and was then retried left only a
+/// counter. Bounded by the attempts a request may make (`max_attempts`, and a
+/// job's pass and retry caps); a caller leaving is not the target's failure
+/// and is not logged as one.
+fn log_failed_attempt(state: &RouterState, request: &CanonicalRequest, attempt: &Attempt) {
+    let event = hypellm_telemetry::Event::new(hypellm_telemetry::Severity::Warn, "request.attempt_failed")
+        .str_field(
+            hypellm_telemetry::Field::RequestId,
+            &request.request_id.to_string(),
+        )
+        .str_field(
+            hypellm_telemetry::Field::Alias,
+            request.requested_model.as_str(),
+        )
+        .str_field(hypellm_telemetry::Field::Target, attempt.target.as_str())
+        .str_field(
+            hypellm_telemetry::Field::Operation,
+            request.operation.as_str(),
+        )
+        .int_field(
+            hypellm_telemetry::Field::Attempts,
+            u64::from(attempt.sequence).saturating_add(1),
+        );
+    state.telemetry.log(&with_failed_attempt(event, attempt));
 }
 
 /// The last attempt of a failed request, on its `request.completed` line.

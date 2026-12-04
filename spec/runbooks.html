@@ -239,6 +239,13 @@ carries the same facts for its last attempt: <code>target</code>, <code>attempt_
 <code>repeat_bytes</code>. All of them are sizes, codes and statuses. The output and the
 provider's error message are never recorded, because specification 10 makes
 both sensitive and provider messages routinely echo the prompt.</p>
+<p>Every failed attempt also gets a <code>request.attempt_failed</code> line of its own as it
+happens, with the same fields plus <code>request_id</code>, <code>alias</code> and the attempt's
+number in <code>attempts</code>. An attempt that failed over to another target, or a job pass
+that found its shim busy and put the job back, is on the record even when the request
+then ended <code>ok</code>. A client leaving is not logged this way. A shim's
+<code>not_ready</code> or <code>out_of_memory</code> appears as <code>error_class=rate_limited</code>: the
+shim is full, not failing, and the breaker does not count it.</p>
 <p>Three readings that come up:</p>
 <ul>
 <li><code>code=invalid_request</code> with <code>attempt_outcome=cancelled</code>: the client

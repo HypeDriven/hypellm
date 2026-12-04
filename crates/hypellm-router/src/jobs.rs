@@ -507,6 +507,9 @@ pub struct JobStore {
     /// Moves on whenever blocked work might have become unblocked: a job
     /// leaving the queue, or a tick passing.
     generation: AtomicU64,
+    /// When a tick last moved the generation on. Shared by every worker, so
+    /// blocked work is tried again once a tick, not once a tick per worker.
+    ticked: Mutex<std::time::Instant>,
     /// Where artifact jobs' parts go. `None` refuses artifact jobs.
     spool: Option<crate::spool::Spool>,
     /// How long between an artifact job's status polls, in milliseconds.
@@ -526,6 +529,7 @@ impl JobStore {
             revisions: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             generation: AtomicU64::new(1),
+            ticked: Mutex::new(std::time::Instant::now()),
             spool: None,
             poll_ms: DEFAULT_POLL_MS,
         }
@@ -890,10 +894,29 @@ impl JobStore {
                 .wait_timeout(queue, TICK)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue = next;
-            if waiting {
+            if waiting && self.tick_passed() {
                 self.generation.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Whether a tick has passed since one last moved the generation on, and
+    /// if so, that this worker is the one to move it.
+    ///
+    /// Every idle worker wakes once a tick; were each to move the generation,
+    /// every blocked job would be tried once a tick *per worker*, and a queue
+    /// of jobs behind one busy slot would be refused hundreds of times a
+    /// second. A job leaving the queue moves it at once, so this paces only
+    /// the fallback, and it is measured on the same monotonic time as the
+    /// tick itself, which is real time.
+    fn tick_passed(&self) -> bool {
+        let mut ticked = self.ticked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(*ticked) < TICK {
+            return false;
+        }
+        *ticked = now;
+        true
     }
 
     /// The queue position a worker should take, if any job is due.
@@ -2104,5 +2127,59 @@ alias id=healthy targets=healthy:model\n", upstream.address.port());
         let id = submit(&router, "test-alias");
         pass(&router);
         assert_eq!(view(&router, &id).state, JobState::Failed);
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+    use hypellm_core::time::{Deadline, TestClock};
+
+    /// A queue whose one job is blocked on a busy slot, and eight idle
+    /// workers: the deployment's `job_workers`. Each worker wakes once a tick;
+    /// if each moved the generation on, the blocked job would be tried eight
+    /// times a tick.
+    #[test]
+    fn blocked_work_is_retried_once_a_tick_however_many_workers_wait() {
+        let store = Arc::new(JobStore::new(JobLimits::DEFAULT));
+        let clock = Arc::new(TestClock::new());
+        let mut request = hypellm_adapters::testing::request_fixture();
+        request.limits.deadline = Deadline::after(clock.as_ref(), Duration::from_secs(600));
+        store
+            .submit(request, vec![], PermissionSet::empty(), None, SubmitTerms::default(), 0, 0)
+            .unwrap();
+        let Some(Taken::Try { work, generation, .. }) = store.take(clock.as_ref(), None) else {
+            panic!("expected the job to be taken");
+        };
+        store.put_back(&work, Wait::Slot, generation, None, 0, 0, 0).unwrap();
+
+        // Each worker loops as a real one does: every try finds the slot still
+        // busy, so the pass puts the job back blocked.
+        let tries = Arc::new(AtomicU64::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (store, clock, tries) = (Arc::clone(&store), Arc::clone(&clock), Arc::clone(&tries));
+                std::thread::spawn(move || {
+                    while let Some(Taken::Try { work, generation, .. }) = store.take(clock.as_ref(), None) {
+                        tries.fetch_add(1, Ordering::SeqCst);
+                        if store.put_back(&work, Wait::Slot, generation, None, 0, 0, 0).is_err() {
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+        let watched = Duration::from_millis(1_100);
+        std::thread::sleep(watched);
+        let moved = tries.load(Ordering::SeqCst);
+        store.shutdown();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        // 1.1 s is four ticks and a bit; a try per worker per tick would be ~35.
+        let ticks = u64::try_from(watched.as_millis() / TICK.as_millis()).unwrap();
+        assert!(moved <= ticks + 2, "the blocked job was tried {moved} times in {watched:?}");
+        assert!(moved >= 2, "blocked work must still be retried on the tick");
     }
 }

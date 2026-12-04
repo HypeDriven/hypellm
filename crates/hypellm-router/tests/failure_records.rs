@@ -160,6 +160,10 @@ fn a_client_that_leaves_is_recorded_as_cancelled_not_as_a_target_failure() {
     assert!(line.contains(r#""code":"invalid_request""#), "{line}");
     assert!(line.contains(r#""attempt_outcome":"cancelled""#), "{line}");
     assert!(line.contains(r#""target":"local:model""#), "{line}");
+    assert!(
+        !router.logs.lines().iter().any(|l| l.contains("request.attempt_failed")),
+        "a client leaving was logged as a failed attempt"
+    );
 }
 
 #[test]

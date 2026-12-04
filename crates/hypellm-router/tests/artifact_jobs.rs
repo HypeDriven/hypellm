@@ -14,6 +14,8 @@
     reason = "specification 18.2 permits these in tests"
 )]
 
+use hypellm_core::canonical::Operation;
+use hypellm_core::ids::TargetId;
 use hypellm_core::time::Clock;
 use hypellm_router::routes::InferenceHandler;
 use hypellm_router::server::{Server, ServerConfig};
@@ -304,6 +306,69 @@ fn a_shim_that_has_not_loaded_its_model_makes_the_job_wait_rather_than_fail() {
     let view = h.wait_terminal(&job);
     assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
     assert_eq!(h.shim.submits().len(), 2, "the job was not tried again");
+}
+
+#[test]
+fn a_shim_busy_or_out_of_memory_is_not_counted_against_its_health() {
+    // A shim runs one job at a time and says `not_ready` while it does: that is
+    // a full slot, not a sick service, and counting it would open the circuit
+    // on a healthy shim after a restart, when the queue tries it back to back.
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]);
+    script.submit_refusals = vec![(503, "not_ready"), (503, "out_of_memory")];
+    let h = Harness::start(script);
+    let job = h.submit(&mesh_job());
+    let view = h.wait_terminal(&job);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
+    assert_eq!(h.shim.submits().len(), 3);
+    let health = h
+        .router
+        .state
+        .health
+        .entry(&TargetId::new("trellis:img3d").unwrap(), Operation::Job);
+    assert_eq!(health.total_failures(), 0, "a busy shim was counted as a failing one");
+    // Each refusal is still on the record, as what it was.
+    let failed = attempt_lines(&h);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(failed[0].contains(r#""provider_code":"not_ready""#), "{}", failed[0]);
+    assert!(failed[1].contains(r#""provider_code":"out_of_memory""#), "{}", failed[1]);
+    assert!(failed.iter().all(|l| l.contains(r#""error_class":"rate_limited""#)), "{failed:?}");
+}
+
+/// The `request.attempt_failed` lines the router logged.
+fn attempt_lines(h: &Harness) -> Vec<String> {
+    h.router
+        .logs
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(r#""event":"request.attempt_failed""#))
+        .collect()
+}
+
+#[test]
+fn a_shim_that_fails_internally_is_still_counted_against_its_health() {
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]);
+    script.submit_refusals = vec![(500, "internal")];
+    let h = Harness::start(script);
+    let job = h.submit(&mesh_job());
+    h.wait_terminal(&job);
+    let health = h
+        .router
+        .state
+        .health
+        .entry(&TargetId::new("trellis:img3d").unwrap(), Operation::Job);
+    assert_eq!(health.total_failures(), 1);
+    // The job then succeeded, so its `request.completed` line says nothing of
+    // the failure: this line is the only record of it.
+    let failed = attempt_lines(&h);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    for field in [
+        r#""target":"trellis:img3d""#,
+        r#""alias":"mesh""#,
+        r#""error_class":"server_error""#,
+        r#""provider_code":"internal""#,
+    ] {
+        assert!(failed[0].contains(field), "{field} missing from {}", failed[0]);
+    }
 }
 
 #[test]
