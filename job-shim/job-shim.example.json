@@ -6,6 +6,7 @@
   "max_part_bytes": 1073741824,
   "max_connections": 16,
   "retention_s": 900,
+  "ready": {"argv": ["/usr/bin/python3", "/opt/hypellm-shim/backends/ready.py", "--service", "http://127.0.0.1:7870"]},
   "verbs": {
     "image-to-3d": {
       "argv": ["/opt/trellis/generate", "--image", "{input:image}", "--prompt", "{prompt}",

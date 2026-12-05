@@ -329,6 +329,79 @@ class ShimCase(unittest.TestCase):
         self.assertEqual((status, json.loads(data)), (200, {"verbs": ["image-to-3d"]}))
 
 
+READY_CHECK = r'''
+import os, sys
+sys.exit(0 if os.path.exists(sys.argv[1]) else 1)
+'''
+
+
+class ReadyCase(ShimCase):
+    """A shim with a `ready` command: the service is up while a flag file
+    exists. The answer is not cached here, so each request checks."""
+
+    def setUp(self) -> None:
+        self.saved_cache = shim_module.READY_CACHE_S
+        shim_module.READY_CACHE_S = 0.0
+        super().setUp()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        shim_module.READY_CACHE_S = self.saved_cache
+
+    def write_config(self, **overrides) -> None:
+        self.flag = os.path.join(self.root, "service-up")
+        checker = os.path.join(self.root, "ready.py")
+        with open(checker, "w") as f:
+            f.write(READY_CHECK)
+        overrides.setdefault("ready", {"argv": [sys.executable, checker, self.flag], "timeout_s": 5})
+        super().write_config(**overrides)
+
+    def service_up(self, up: bool) -> None:
+        if up:
+            open(self.flag, "w").close()
+        elif os.path.exists(self.flag):
+            os.remove(self.flag)
+
+    def test_a_shim_whose_service_is_down_refuses_a_job_before_accepting_it(self) -> None:
+        self.service_up(False)
+        status, _, data = self.submit()
+        # Refused, not accepted and failed: the router can still send the
+        # job to another machine, and counts this one as unhealthy.
+        self.assertEqual((status, json.loads(data)), (503, {"error": "internal"}))
+        self.assertEqual(self.job_dirs(), [], "a job was started on a service that is down")
+        status, _, data = self.call("GET", "/job/v1/health")
+        self.assertEqual((status, json.loads(data)), (503, {"error": "internal"}))
+
+    def test_a_service_that_comes_back_is_offered_work_again(self) -> None:
+        self.service_up(False)
+        self.assertEqual(self.submit()[0], 503)
+        self.service_up(True)
+        status, _, data = self.submit()
+        self.assertEqual(status, 202, data)
+        self.assertEqual(self.wait(json.loads(data)["id"])["state"], "succeeded")
+        self.assertEqual(self.call("GET", "/job/v1/health")[0], 200)
+
+    def test_a_busy_service_is_reported_busy_not_broken(self) -> None:
+        self.service_up(True)
+        status, _, data = self.submit("sleep")
+        self.assertEqual(status, 202, data)
+        job = json.loads(data)["id"]
+        # Generating, the service may not answer a check; the running job is
+        # the evidence it works, so neither route reads it as broken.
+        self.service_up(False)
+        status, _, data = self.submit()
+        self.assertEqual((status, json.loads(data)), (503, {"error": "not_ready"}))
+        self.assertEqual(self.call("GET", "/job/v1/health")[0], 200)
+        self.call("DELETE", f"/job/v1/jobs/{job}")
+        self.wait(job)
+
+
+# ReadyCase is a ShimCase for its harness only; ShimCase's own tests run once,
+# in ShimCase.
+for _name in [n for n in dir(ShimCase) if n.startswith("test_")]:
+    setattr(ReadyCase, _name, None)
+
+
 class ConfigurationCase(unittest.TestCase):
     def setUp(self) -> None:
         self.root = tempfile.mkdtemp(prefix="hypellm-job-shim-config-")
@@ -371,6 +444,21 @@ class ConfigurationCase(unittest.TestCase):
         ):
             with self.assertRaises(shim_module.ConfigError, msg=json.dumps(verb)):
                 self.load(verb)
+
+    def test_a_readiness_command_is_a_fixed_absolute_argv(self) -> None:
+        config = self.load(self.good(), ready={"argv": ["/opt/ready", "--service", "http://svc:80"]})
+        self.assertEqual(config.ready_argv, ("/opt/ready", "--service", "http://svc:80"))
+        self.assertIsNone(self.load(self.good()).ready_argv)
+        for ready in (
+            {"argv": ["ready"]},
+            {"argv": ["/opt/ready", "{prompt}"]},
+            {"argv": []},
+            {"argv": ["/opt/ready"], "timeout_s": 600},
+            {"argv": ["/opt/ready"], "shell": True},
+            ["/opt/ready"],
+        ):
+            with self.assertRaises(shim_module.ConfigError, msg=json.dumps(ready)):
+                self.load(self.good(), ready=ready)
 
     def test_a_key_others_can_read_is_refused(self) -> None:
         os.chmod(self.key_file, 0o644)

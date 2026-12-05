@@ -62,9 +62,10 @@ class FakeService:
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(data)
+                if self.command != "HEAD":
+                    self.wfile.write(data)
 
-            do_GET = do_POST = do_DELETE = handle_any  # noqa: N815
+            do_GET = do_POST = do_DELETE = do_HEAD = handle_any  # noqa: N815
 
         class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
             daemon_threads = True
@@ -559,6 +560,31 @@ class MossCase(Case):
 # --------------------------------------------------------------------------
 # Shared
 # --------------------------------------------------------------------------
+
+
+class ReadyCase(Case):
+    """`ready.py`, the shim's readiness check: a service that answers is
+    ready, one that is not running or fails every request is not."""
+
+    def check(self, service: str) -> int:
+        return subprocess.run([sys.executable, os.path.join(HERE, "ready.py"), "--service", service, "--timeout", "2"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=30, check=False).returncode
+
+    def test_any_answer_under_500_is_ready_and_nothing_but_a_head_is_sent(self) -> None:
+        for status in (200, 404, 405):
+            service = self.fake(lambda _m, _p, _b, status=status: json_reply({"detail": "x"}, status))
+            self.assertEqual(self.check(service.url), 0, status)
+            self.assertEqual(service.sent(), [("HEAD", "/", b"")])
+
+    def test_a_service_failing_every_request_or_not_running_is_not_ready(self) -> None:
+        for status in (500, 503):
+            service = self.fake(lambda _m, _p, _b, status=status: json_reply({"detail": "x"}, status))
+            self.assertEqual(self.check(service.url), 1, status)
+        gone = self.fake(lambda _m, _p, _b: json_reply({}))
+        url = gone.url
+        gone.close()
+        self.assertEqual(self.check(url), 1)
 
 
 class SharedCase(Case):

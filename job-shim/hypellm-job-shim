@@ -9,7 +9,7 @@ HypeLLM workspace and is not built by `cargo build --workspace`, for the same
 reason `agent/` and `tls-helper/` are not: the router never executes a process
 (specification 26.2), and running a generator is exactly that.
 
-    GET    /job/v1/health                 → 200 { verbs[] }
+    GET    /job/v1/health                 → 200 { verbs[] }, or 503 { error } when not ready
     POST   /job/v1/jobs                   → 202 { id }
     GET    /job/v1/jobs/{id}              → { state, progress_permille, eta_ms, elapsed_ms, error, parts[] }
     GET    /job/v1/jobs/{id}/parts/{name} → bytes, with Content-Type and Content-Length
@@ -41,6 +41,12 @@ The rules it exists to keep
    sizes. A job's directory is removed when it is cancelled or expires.
 7. **No prompt is logged.** A log line names the method, the route and the
    status, never a body.
+8. **A job is accepted only when the service can run it.** An optional
+   `ready` command — an absolute program and fixed arguments, no
+   placeholders — is run before a job is accepted, and its answer is kept for
+   a few seconds. A failure refuses the submission as `internal`, before
+   acceptance, so the router can send the job to another machine instead of
+   watching it fail after it was accepted. Health answers the same way.
 
 Configuration is a JSON file; see `job-shim.example.json` beside this file and
 spec/components/job-shim.html.
@@ -78,6 +84,8 @@ MAX_INPUTS = 4
 MAX_PARTS = 4
 MAX_PROMPT_BYTES = 64 * 1024
 READ_CHUNK = 64 * 1024
+# How long a readiness answer stands before the command is run again.
+READY_CACHE_S = 5.0
 
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
@@ -148,6 +156,9 @@ class Config:
     max_part_bytes: int = 1024 * 1024 * 1024
     max_connections: int = 16
     retention_s: int = 900
+    # The readiness command, and how long it may take; None when not checked.
+    ready_argv: tuple[str, ...] | None = None
+    ready_timeout_s: int = 5
 
 
 class ConfigError(Exception):
@@ -249,7 +260,7 @@ def load_config(path: str) -> Config:
         raise ConfigError("configuration must be an object")
     unknown = set(document) - {
         "listen", "key_file", "work_dir", "verbs", "max_body_bytes",
-        "max_part_bytes", "max_connections", "retention_s",
+        "max_part_bytes", "max_connections", "retention_s", "ready",
     }
     if unknown:
         raise ConfigError(f"unknown fields {sorted(unknown)}")
@@ -270,6 +281,7 @@ def load_config(path: str) -> Config:
     if not isinstance(verbs_document, dict) or not verbs_document:
         raise ConfigError("verbs must declare at least one verb")
     verbs = {name: load_verb(name, verb) for name, verb in verbs_document.items()}
+    ready_argv, ready_timeout_s = load_ready(document.get("ready"))
     return Config(
         host=host.strip("[]"),
         port=int(port_text),
@@ -280,7 +292,30 @@ def load_config(path: str) -> Config:
         max_part_bytes=bounded_int(document, "max_part_bytes", 1024 * 1024 * 1024, 1, MAX_PART_CEILING),
         max_connections=bounded_int(document, "max_connections", 16, 1, MAX_CONNECTIONS_CEILING),
         retention_s=bounded_int(document, "retention_s", 900, 1, 86_400),
+        ready_argv=ready_argv,
+        ready_timeout_s=ready_timeout_s,
     )
+
+
+def load_ready(document: Any) -> tuple[tuple[str, ...] | None, int]:
+    """`{"argv": [...], "timeout_s": n}`: a fixed command, exit 0 when ready."""
+    if document is None:
+        return None, 5
+    if not isinstance(document, dict):
+        raise ConfigError("ready must be an object")
+    unknown = set(document) - {"argv", "timeout_s"}
+    if unknown:
+        raise ConfigError(f"ready: unknown fields {sorted(unknown)}")
+    argv = document.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(a, str) for a in argv)
+        or not os.path.isabs(argv[0])
+        or any(PLACEHOLDER.search(a) for a in argv)
+    ):
+        raise ConfigError("ready: argv must be a list of strings starting with an absolute program, with no placeholders")
+    return tuple(argv), bounded_int(document, "timeout_s", 5, 1, 30)
 
 
 def read_key(path: str) -> bytes:
@@ -322,6 +357,44 @@ class Jobs:
         self.log = log
         self.lock = threading.Lock()
         self.jobs: dict[str, Job] = {}
+        # One readiness check at a time; a caller arriving during one waits
+        # for its answer rather than starting another.
+        self.ready_lock = threading.Lock()
+        self.ready_checked: float | None = None
+        self.ready_ok = True
+
+    def ready(self) -> bool:
+        """Whether the service can take a job: the `ready` command's answer,
+        kept for READY_CACHE_S. True when no command is configured."""
+        argv = self.config.ready_argv
+        if argv is None:
+            return True
+        with self.ready_lock:
+            now = time.monotonic()
+            if self.ready_checked is not None and now - self.ready_checked < READY_CACHE_S:
+                return self.ready_ok
+            try:
+                ok = subprocess.run(
+                    argv,
+                    cwd=self.config.work_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+                    timeout=self.config.ready_timeout_s,
+                    check=False,
+                ).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+            if ok != self.ready_ok:
+                self.log.line(event="service_ready" if ok else "service_not_ready")
+            self.ready_ok = ok
+            self.ready_checked = time.monotonic()
+            return ok
+
+    def running(self) -> bool:
+        with self.lock:
+            return any(j.state == "running" for j in self.jobs.values())
 
     def sweep_locked(self) -> None:
         now = time.monotonic()
@@ -334,6 +407,12 @@ class Jobs:
 
     def submit(self, document: Any) -> str:
         verb, prompt, params, inputs, options = validate_submit(document, self.config)
+        # Busy first: a service generating may be too occupied to answer the
+        # check, and a busy shim is not a broken one.
+        if self.running():
+            raise Refusal(503, "not_ready")
+        if not self.ready():
+            raise Refusal(503, "internal")
         with self.lock:
             self.sweep_locked()
             if any(j.state == "running" for j in self.jobs.values()):
@@ -678,6 +757,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def dispatch(self, method: str) -> int:
         jobs = self.shim.jobs
         if method == "GET" and self.path == "/job/v1/health":
+            # Not checked while a job runs: the service is busy with it, and
+            # the job itself is the evidence that it works.
+            if not jobs.running() and not jobs.ready():
+                self.reply(503, {"error": "internal"})
+                return 503
             self.reply(200, {"verbs": sorted(self.shim.config.verbs)})
             return 200
         if method == "POST" and self.path == "/job/v1/jobs":

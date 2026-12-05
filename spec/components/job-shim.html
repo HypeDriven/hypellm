@@ -120,9 +120,18 @@ time — a second submit is <code>503 not_ready</code> — a job's wall time, 64
 part sizes. A failed or cancelled job's files are removed at once, a succeeded one's
 after <code>retention_s</code>, and everything a previous process left is removed at start.</li>
 <li><strong>No prompt is logged.</strong> A log line is the method, the route and the status.</li>
+<li><strong>A job is accepted only when the service can run it.</strong> With <code>ready</code>
+configured, the shim runs that command before it accepts a job and keeps the answer
+for five seconds. If the command fails, the submit is refused as <code>503 internal</code>
+<em>before</em> acceptance. The router counts that against the shim's health and can send
+the job to another machine. Without the check, a shim whose service is down accepts
+the job and then fails it, after the router can no longer move it. Health answers
+<code>503 internal</code> the same way, except while a job runs: a generating service may be
+too busy to answer, and the running job shows it works. A busy shim is still
+<code>503 not_ready</code>, checked first.</li>
 </ul>
 <h2 id="the-protocol">The protocol</h2>
-<pre><code class="language-text">GET    /job/v1/health                 → 200 { verbs[] }
+<pre><code class="language-text">GET    /job/v1/health                 → 200 { verbs[] }, or 503 { error } when the service is not ready
 POST   /job/v1/jobs                   → 202 { id }
 GET    /job/v1/jobs/{id}              → { state, progress_permille, elapsed_ms, error, parts[] }
 GET    /job/v1/jobs/{id}/parts/{name} → bytes, with Content-Type and Content-Length
@@ -157,6 +166,7 @@ too; the command finds it at <code>in/&lt;name&gt;.&lt;ext&gt;</code>, or does n
 <tr><td><code>max_part_bytes</code></td><td>Largest output served</td><td>1 GiB</td></tr>
 <tr><td><code>max_connections</code></td><td>Concurrent connections; past it a connection is closed</td><td>16</td></tr>
 <tr><td><code>retention_s</code></td><td>How long a finished job is kept</td><td>900</td></tr>
+<tr><td><code>ready</code></td><td><code>{"argv": […], "timeout_s": n}</code>: a fixed command, an absolute program and no placeholders, that exits 0 when the service can take a job. <code>timeout_s</code> is 1–30. Usually <code>backends/ready.py --service URL</code></td><td>not checked</td></tr>
 </tbody>
 </table></div>
 <h2 id="setting-it-up">Setting it up</h2>
@@ -175,6 +185,10 @@ into the declared files. Each is Python's standard library only; each takes the 
 address from a fixed <code>--service</code> argument in the configuration, never from the job; each
 refuses a param or option it cannot honour (exit 65) rather than ignoring it; each
 checks that what the service returned is the media type the part declares.</p>
+<p><code>ready.py --service URL</code> is the readiness check for every backend. It sends one
+<code>HEAD /</code> and exits 0 on any answer under 500. A service whose model is not loaded
+yet still counts as ready, since it loads the model for the job. A service that is
+not running, does not answer within the timeout, or answers 5xx does not.</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead>
 <tr>
