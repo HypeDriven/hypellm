@@ -28,6 +28,9 @@
 #include <wincred.h>
 #include <uxtheme.h>
 
+#include "hype_suite.hpp"
+#include "window_place.hpp"
+
 #ifndef PROCESS_POWER_THROTTLING_CURRENT_VERSION
 #define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
 #endif
@@ -87,37 +90,40 @@ constexpr UINT_PTR kPollTimer = 1;
 // that the refresh ended without a completion and keeps polling alive.
 constexpr UINT_PTR kRefreshWatchdogTimer = 2;
 constexpr UINT kRefreshWatchdogMillis = 5000;
-constexpr int kMonitorLogicalMinWidth = 200;
-constexpr int kMonitorMinWindowWidth = 140;
-constexpr int kMonitorResizeEdge = 8;
-constexpr int kMonitorCorner = 14;
-constexpr int kMonitorFontPx = 16;
-constexpr int kMonitorSmallFontPx = 13;
-constexpr int kMonitorDefaultWidth = 250;
+// The narrowest the rows are measured as wanting: the preferred width the
+// window advertises to Auto tile never drops below it.
+constexpr int kMonitorNaturalMinWidth = 200;
+constexpr int kMonitorFontPx = hypesuite::kBodyFontPx;
+constexpr int kMonitorSmallFontPx = hypesuite::kSmallFontPx;
 constexpr int kMonitorClickSlop = 4;
 constexpr DWORD kDefaultPollSeconds = 2;
 constexpr DWORD kDefaultWindowSeconds = 60;
 constexpr std::size_t kMaxBodyBytes = 4 * 1024 * 1024;
 
-constexpr COLORREF kBackground = RGB(31, 33, 39);
-constexpr COLORREF kEditBackground = RGB(45, 48, 56);
-constexpr COLORREF kText = RGB(232, 233, 236);
-constexpr COLORREF kTextActive = RGB(248, 250, 252);
-constexpr COLORREF kTextDim = RGB(148, 152, 160);
-constexpr COLORREF kHeading = RGB(120, 126, 138);
-constexpr COLORREF kTrackActive = RGB(78, 82, 94);
-constexpr COLORREF kTrackIdle = RGB(46, 48, 56);
-constexpr COLORREF kAuthRowBackground = RGB(118, 58, 14);
-constexpr COLORREF kAuthRowText = RGB(255, 196, 96);
+// The Hype suite's style tokens (section 1 of its contract).
+namespace token = hypesuite::color;
+const COLORREF kBackground = hypesuite::colorRef(token::background);
+const COLORREF kEditBackground = hypesuite::colorRef(token::input);
+const COLORREF kText = hypesuite::colorRef(token::text);
+const COLORREF kTextActive = hypesuite::colorRef(token::textStrong);
+const COLORREF kTextDim = hypesuite::colorRef(token::textMuted);
+const COLORREF kHeading = hypesuite::colorRef(token::heading);
+const COLORREF kTrackActive = hypesuite::colorRef(token::trackActive);
+const COLORREF kTrackIdle = hypesuite::colorRef(token::trackIdle);
+const COLORREF kAuthRowBackground = hypesuite::colorRef(token::warnBackground);
+const COLORREF kAuthRowText = hypesuite::colorRef(token::warnText);
+// The suite has an error text token but no error background; this one is the
+// monitor's own, kept until the contract names one.
 constexpr COLORREF kDownRowBackground = RGB(96, 30, 30);
-constexpr COLORREF kDownRowText = RGB(255, 170, 160);
-constexpr COLORREF kThroughputFill = RGB(64, 196, 255);
+const COLORREF kDownRowText = hypesuite::colorRef(token::errorText);
+// A series of data, so the accent.
+const COLORREF kThroughputFill = hypesuite::colorRef(token::accent);
 // A model row the router says is not available, and one it says is recovering.
 // Activity alone cannot carry this: a quiet target and a quarantined one draw
 // identically when brightness is the only signal, and the second is the row
 // the panel was opened for.
-constexpr COLORREF kUnavailableText = RGB(255, 138, 128);
-constexpr COLORREF kRecoveringText = RGB(255, 196, 96);
+const COLORREF kUnavailableText = hypesuite::colorRef(token::errorText);
+const COLORREF kRecoveringText = hypesuite::colorRef(token::warnText);
 
 enum ControlId {
     IdBaseUrlLabel = 100,
@@ -144,6 +150,7 @@ enum ControlId {
     IdTrayConsole,
     IdTrayOptions,
     IdTrayQuit,
+    IdAutoTile,
 };
 
 std::string narrow(std::wstring_view value) {
@@ -162,11 +169,15 @@ std::wstring wide(std::string_view value) {
     return result;
 }
 
-DWORD readDword(const wchar_t* name, DWORD fallback) {
-    DWORD value = fallback;
+std::optional<DWORD> readDwordValue(const wchar_t* name) {
+    DWORD value = 0;
     DWORD size = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, kRegistryKey, name, RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) return fallback;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegistryKey, name, RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) return std::nullopt;
     return value;
+}
+
+DWORD readDword(const wchar_t* name, DWORD fallback) {
+    return readDwordValue(name).value_or(fallback);
 }
 
 void writeDword(const wchar_t* name, DWORD value) {
@@ -510,22 +521,31 @@ private:
     void updateAll();
     void rebuildRows();
     void layoutMonitor();
-    void syncFloatingWindowSize();
+    void syncFloatingWindowSize(HeightRule rule = HeightRule::Follow);
     void renderMonitorBitmap();
     void destroyMonitorBitmap();
     void paintFloating();
     double monitorScale() const;
     POINT toLogical(POINT client) const;
-    enum class ResizeEdge { None, Right, Bottom, Corner };
-    ResizeEdge resizeEdgeAt(POINT client) const;
+    hypesuite::Edges resizeEdgesAt(POINT client) const;
     const MonitorHit* hitAt(POINT client) const;
     void activateTooltip(POINT clientPoint);
     void handleMonitorClick(POINT client);
+
+    // Hype suite participation: section 2 properties, section 4 Place, and
+    // section 5 save and restore.
+    void joinSuite();
+    void onPlace(LPARAM lParam);
+    void onDpiChanged(const RECT& suggested);
+    void recoverIfOffscreen();
+    void saveMonitorFrame();
 
     HICON createGaugeIcon(const TraySummary& summary);
     void installTrayIcon();
     void updateTrayIcon();
     void showTrayMenu();
+    void showWindowMenu(POINT at);
+    void runMenuCommand(UINT command, POINT at);
     void toggleMonitor();
     void openConsole();
 
@@ -583,21 +603,24 @@ private:
     std::vector<MonitorHit> hits_;
     std::vector<int> rowTops_;
     std::vector<int> rowHeights_;
+    // The window is a suite content window: its width is the user's (or a
+    // tile's), the rows are laid out at the monitor's scale across it, and its
+    // height is what the rows need.
     int logicalWidth_{kMonitorDefaultWidth};
     int logicalHeight_{48};
     int contentHeight_{48};
+    int naturalWidth_{kMonitorNaturalMinWidth};
+    int appliedContent_{-1};
     int scrollOffset_{0};
+    double scale_{1.0};
     HBITMAP monitorBitmap_{};
     void* monitorBits_{};
     int monitorBmpW_{0};
     int monitorBmpH_{0};
-    bool dragging_{false};
-    bool resizing_{false};
-    ResizeEdge resizeEdge_{ResizeEdge::None};
-    POINT dragStart_{};
-    POINT windowStart_{};
-    POINT resizeCursorStart_{};
-    int resizeStartWidth_{0};
+    hypesuite::Drag drag_;
+    // Set while a Place is applied, so the DPI change it may cause neither
+    // resizes the window nor re-derives its height.
+    bool placing_{false};
 };
 
 void App::applyLowSystemPriorities() {
@@ -664,14 +687,24 @@ bool App::initialize(HINSTANCE instance) {
 
     trayWindow_ = CreateWindowExW(0, trayClass.lpszClassName, kAppName, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance_, this);
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
-    const int x = static_cast<int>(readDword(L"MonitorX", 30));
-    const int y = static_cast<int>(readDword(L"MonitorY", 30));
-    const int width = std::max(static_cast<int>(readDword(L"MonitorWidth", kMonitorDefaultWidth)), kMonitorMinWindowWidth);
+    // Section 5: reopen where it was, by the suite's startup rule.
+    StoredPlacement stored;
+    if (auto frame = readString(L"MonitorFrame", L""); !frame.empty()) stored.frame = std::move(frame);
+    if (const auto x = readDwordValue(L"MonitorX")) stored.legacyX = static_cast<int>(*x);
+    if (const auto y = readDwordValue(L"MonitorY")) stored.legacyY = static_cast<int>(*y);
+    if (const auto width = readDwordValue(L"MonitorWidth")) stored.legacyWidth = static_cast<int>(*width);
+    const auto screens = hypesuite::monitors();
+    const hypesuite::Rect start = startupFrame(stored, screens);
     floatingWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | (readDword(L"AlwaysOnTop", 1) ? WS_EX_TOPMOST : 0),
-        floatingClass.lpszClassName, kAppName, WS_POPUP, x, y, width, 80, nullptr, nullptr, instance_, this);
+        floatingClass.lpszClassName, kAppName, WS_POPUP, start.left, start.top, start.width(), start.height(),
+        nullptr, nullptr, instance_, this);
     optionsWindow_ = CreateWindowExW(WS_EX_APPWINDOW, optionsClass.lpszClassName, L"HypeLLM Monitor Options",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 640, 720, nullptr, nullptr, instance_, this);
     if (!trayWindow_ || !floatingWindow_ || !optionsWindow_) return false;
+    joinSuite();
+    if (const hypesuite::Rect window = hypesuite::windowRectForFrame(floatingWindow_, start); window != start) {
+        SetWindowPos(floatingWindow_, nullptr, window.left, window.top, window.width(), window.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(optionsWindow_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -683,10 +716,10 @@ bool App::initialize(HINSTANCE instance) {
     syncLaunchAtLoginPath();
 
     updateAll();
-    RECT monitorRect{};
-    GetWindowRect(floatingWindow_, &monitorRect);
-    if (!MonitorFromRect(&monitorRect, MONITOR_DEFAULTTONULL)) SetWindowPos(floatingWindow_, nullptr, 30, 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-    if (readDword(L"MonitorVisible", 1)) ShowWindow(floatingWindow_, SW_SHOWNOACTIVATE);
+    if (readDword(L"MonitorVisible", 1)) {
+        ShowWindow(floatingWindow_, SW_SHOWNOACTIVATE);
+        saveMonitorFrame();
+    }
 
     if (!readDword(L"FirstRunComplete", 0)) {
         // Asked once, as HypeLimits does; declining is not asked again, and
@@ -824,15 +857,14 @@ POINT App::toLogical(POINT client) const {
     return {static_cast<int>(std::lround(client.x / scale)), static_cast<int>(std::lround(client.y / scale))};
 }
 
-App::ResizeEdge App::resizeEdgeAt(POINT client) const {
-    RECT bounds{};
-    GetClientRect(floatingWindow_, &bounds);
-    const bool right = client.x >= bounds.right - kMonitorResizeEdge;
-    const bool bottom = client.y >= bounds.bottom - kMonitorResizeEdge;
-    if (right && bottom) return ResizeEdge::Corner;
-    if (right) return ResizeEdge::Right;
-    if (bottom) return ResizeEdge::Bottom;
-    return ResizeEdge::None;
+// The suite's resize edges, less the top and bottom: a content window's
+// height is its rows', so a press there moves the window rather than offering
+// a resize that could not happen.
+hypesuite::Edges App::resizeEdgesAt(POINT client) const {
+    hypesuite::Edges edges = hypesuite::edgesAt(floatingWindow_, client);
+    edges.top = false;
+    edges.bottom = false;
+    return edges;
 }
 
 const MonitorHit* App::hitAt(POINT client) const {
@@ -886,7 +918,9 @@ void App::layoutMonitor() {
             if (row.kind == RowKind::Status) need = std::min(need, 260);
             maxText = std::max(maxText, need);
         }
-        logicalWidth_ = std::max(kMonitorLogicalMinWidth, maxText + 2 * kSidePad);
+        // What the rows would like, advertised as the preferred width; the
+        // window's own width is left alone (section 5: no auto-grow).
+        naturalWidth_ = std::max(kMonitorNaturalMinWidth, maxText + 2 * kSidePad);
 
         for (std::size_t index = 0; index < rows_.size(); ++index) {
             if (rows_[index].kind != RowKind::Status) continue;
@@ -903,7 +937,7 @@ void App::layoutMonitor() {
         // status row. The geometry is still built for every row, because the
         // renderer indexes it by row - an early return here once left it empty
         // and the next paint read past its end.
-        logicalWidth_ = kMonitorLogicalMinWidth;
+        naturalWidth_ = kMonitorNaturalMinWidth;
     }
 
     RowStack stack = stackRows(rows_, 8, wrapped);
@@ -918,36 +952,38 @@ void App::layoutMonitor() {
     contentHeight_ = std::max(40, stack.bottom + 4);
 }
 
-void App::syncFloatingWindowSize() {
-    layoutMonitor();
-    RECT window{};
-    GetWindowRect(floatingWindow_, &window);
+void App::syncFloatingWindowSize(HeightRule rule) {
+    scale_ = hypesuite::windowScale(floatingWindow_);
     RECT client{};
     GetClientRect(floatingWindow_, &client);
-    int width = client.right - client.left;
-    if (width <= 0) width = window.right - window.left;
-    width = std::max(width, kMonitorMinWindowWidth);
-    int top = window.top;
-    logicalHeight_ = contentHeight_;
-    MONITORINFO monitor{sizeof(monitor)};
+    const hypesuite::Rect frame = hypesuite::visibleFrame(floatingWindow_);
+    const int width = client.right > 0 ? static_cast<int>(client.right) : std::max(1, frame.width());
+    // Rows are laid out across the window's width at its monitor's scale.
+    logicalWidth_ = std::max(1, hypesuite::roundAway(width / scale_));
+    layoutMonitor();
+
+    hypesuite::Rect work{};
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
     if (GetMonitorInfoW(MonitorFromWindow(floatingWindow_, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        const int workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
-        const int maxLogicalHeight = std::max(1, static_cast<int>(
-            static_cast<double>(workHeight) * logicalWidth_ / width));
-        logicalHeight_ = std::min(contentHeight_, maxLogicalHeight);
+        work = {static_cast<int>(monitor.rcWork.left), static_cast<int>(monitor.rcWork.top),
+                static_cast<int>(monitor.rcWork.right), static_cast<int>(monitor.rcWork.bottom)};
     }
-    scrollOffset_ = std::clamp(scrollOffset_, 0, contentHeight_ - logicalHeight_);
-    const int height = std::max(1, static_cast<int>(std::lround(
-        static_cast<double>(logicalHeight_) * static_cast<double>(width) / static_cast<double>(logicalWidth_))));
-    if (height > window.bottom - window.top && monitor.rcWork.bottom > monitor.rcWork.top) {
-        top = std::max(static_cast<int>(monitor.rcWork.top),
-            std::min(top, static_cast<int>(monitor.rcWork.bottom) - height));
+    // A drag owns the frame until it ends; the height catches up then.
+    if (rule == HeightRule::Follow && drag_.active()) rule = HeightRule::Defer;
+    if (const hypesuite::Rect next = contentFrame(frame, contentHeight_, appliedContent_, scale_, work, rule); next != frame) {
+        const hypesuite::Rect window = hypesuite::windowRectForFrame(floatingWindow_, next);
+        SetWindowPos(floatingWindow_, nullptr, window.left, window.top, window.width(), window.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+        GetClientRect(floatingWindow_, &client);
     }
-    if (window.right - window.left != width || window.bottom - window.top != height || top != window.top) {
-        SetWindowPos(floatingWindow_, nullptr, window.left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    const int corner = std::max(4, static_cast<int>(std::lround(kMonitorCorner * monitorScale())));
-    SetWindowRgn(floatingWindow_, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
+    // The bitmap is stretched onto the client, so its logical height keeps
+    // the client's proportions; past the content it is empty, short of it the
+    // rows scroll.
+    const int clientWidth = std::max(1, static_cast<int>(client.right));
+    const int clientHeight = std::max(1, static_cast<int>(client.bottom));
+    logicalHeight_ = std::max(1, hypesuite::roundAway(static_cast<double>(clientHeight) * logicalWidth_ / clientWidth));
+    scrollOffset_ = std::clamp(scrollOffset_, 0, std::max(0, contentHeight_ - logicalHeight_));
+    hypesuite::setPreferred(floatingWindow_, naturalWidth_, contentHeight_);
 }
 
 void App::destroyMonitorBitmap() {
@@ -1113,6 +1149,8 @@ void App::paintFloating() {
         SelectObject(mem, oldBmp);
         DeleteDC(mem);
     }
+    // Drawn at device pixels after the stretch, so the 1 px line stays sharp.
+    hypesuite::drawBorder(dc, client, scale_);
     EndPaint(floatingWindow_, &paint);
 }
 
@@ -1211,25 +1249,146 @@ void App::updateTrayIcon() {
     trayIcon_ = newIcon;
 }
 
+// The tray's own menu, as before, plus Auto tile for the monitor the tray is
+// on. Drawn dark by the suite module.
 void App::showTrayMenu() {
+    POINT cursor{};
+    GetCursorPos(&cursor);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IdTrayShow, IsWindowVisible(floatingWindow_) ? L"Hide Monitor" : L"Show Monitor");
     AppendMenuW(menu, MF_STRING, IdTrayRefresh, L"Refresh now");
     AppendMenuW(menu, MF_STRING | (endpoint_ ? 0 : MF_GRAYED), IdTrayConsole, L"Open admin console");
     AppendMenuW(menu, MF_STRING, IdTrayOptions, L"Options...");
+    AppendMenuW(menu, MF_STRING, IdAutoTile, L"Auto tile");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IdTrayQuit, L"Quit");
-    POINT cursor{};
-    GetCursorPos(&cursor);
     SetForegroundWindow(trayWindow_);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, cursor.x, cursor.y, 0, trayWindow_, nullptr);
+    const UINT command = hypesuite::trackMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+                                              cursor.x, cursor.y, trayWindow_);
     DestroyMenu(menu);
+    runMenuCommand(command, cursor);
+}
+
+// The floating window's menu, in the suite's order: the app's items, a
+// separator, Auto tile, then hide and quit.
+void App::showWindowMenu(POINT at) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IdTrayRefresh, L"Refresh now");
+    AppendMenuW(menu, MF_STRING | (endpoint_ ? 0 : MF_GRAYED), IdTrayConsole, L"Open admin console");
+    AppendMenuW(menu, MF_STRING, IdTrayOptions, L"Options...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IdAutoTile, L"Auto tile");
+    AppendMenuW(menu, MF_STRING, IdTrayShow, L"Hide Monitor");
+    AppendMenuW(menu, MF_STRING, IdTrayQuit, L"Quit");
+    SetForegroundWindow(floatingWindow_);
+    const UINT command = hypesuite::trackMenu(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                              at.x, at.y, floatingWindow_);
+    DestroyMenu(menu);
+    runMenuCommand(command, at);
+}
+
+// `at` is the cursor at the right-click: Auto tile lays out the monitor under it.
+void App::runMenuCommand(UINT command, POINT at) {
+    switch (command) {
+    case IdTrayShow: toggleMonitor(); break;
+    case IdTrayRefresh:
+        KillTimer(trayWindow_, kPollTimer);
+        refresh();
+        break;
+    case IdTrayConsole: openConsole(); break;
+    case IdTrayOptions: showOptions(); break;
+    case IdAutoTile: hypesuite::autoTile(at); break;
+    case IdTrayQuit: DestroyWindow(trayWindow_); break;
+    default: break;
+    }
 }
 
 void App::toggleMonitor() {
     const bool visible = IsWindowVisible(floatingWindow_) != FALSE;
+    if (visible) saveMonitorFrame();
     ShowWindow(floatingWindow_, visible ? SW_HIDE : SW_SHOWNOACTIVATE);
     writeDword(L"MonitorVisible", visible ? 0 : 1);
+    if (!visible) {
+        recoverIfOffscreen();
+        saveMonitorFrame();
+    }
+}
+
+void App::joinSuite() {
+    hypesuite::squareCorners(floatingWindow_);
+    hypesuite::applyOpacity(floatingWindow_);
+    hypesuite::setProperties(floatingWindow_, hypesuite::WindowRole{hypesuite::kAppHypeLlm, kMonitorRank, hypesuite::Kind::Content,
+        kMonitorMinWidth, kMonitorMinHeight, naturalWidth_, contentHeight_});
+    hypesuite::allowPlace(floatingWindow_);
+}
+
+// Section 4.5: the frame a tile gave is applied as given - no snap, and the
+// height is kept even where it differs from the rows' by a rounding pixel -
+// then the rows are laid out again across the new width and the frame saved.
+void App::onPlace(LPARAM lParam) {
+    drag_.end();
+    placing_ = true;
+    hypesuite::applyPlace(floatingWindow_, lParam);
+    placing_ = false;
+    destroyMonitorBitmap();
+    syncFloatingWindowSize(HeightRule::Keep);
+    InvalidateRect(floatingWindow_, nullptr, FALSE);
+    saveMonitorFrame();
+}
+
+// A new scale. Outside a drag or a Place the window takes the width Windows
+// suggests (its logical width kept); during one the width is left as it is,
+// because the drag or the tile owns it. Either way the height is re-derived
+// from the rows at the new scale - except under a Place, whose height stands.
+void App::onDpiChanged(const RECT& suggested) {
+    if (!placing_ && !drag_.active()) {
+        RECT window{};
+        GetWindowRect(floatingWindow_, &window);
+        SetWindowPos(floatingWindow_, nullptr, window.left, window.top, suggested.right - suggested.left, window.bottom - window.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    destroyMonitorBitmap();
+    if (placing_) {
+        syncFloatingWindowSize(HeightRule::Keep);
+    } else if (drag_.active()) {
+        // The drag puts its own frame back on every step; forgetting what was
+        // applied makes the height follow the new scale when it ends.
+        appliedContent_ = -1;
+        syncFloatingWindowSize(HeightRule::Defer);
+    } else {
+        syncFloatingWindowSize(HeightRule::Force);
+    }
+    InvalidateRect(floatingWindow_, nullptr, FALSE);
+    if (!placing_ && !drag_.active()) recoverIfOffscreen();
+}
+
+// Section 5: a window whose centre left every monitor goes back by the
+// startup rule, keeping its size; nothing else moves.
+void App::recoverIfOffscreen() {
+    const auto screens = hypesuite::monitors();
+    const hypesuite::Rect frame = hypesuite::visibleFrame(floatingWindow_);
+    if (screens.empty() || hypesuite::centerOnAnyMonitor(frame, screens)) return;
+    const hypesuite::Rect target = hypesuite::restoreFrame(hypesuite::saveFrame(frame, screens), screens);
+    const hypesuite::Rect window = hypesuite::windowRectForFrame(floatingWindow_, target);
+    SetWindowPos(floatingWindow_, nullptr, window.left, window.top, window.width(), window.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+    destroyMonitorBitmap();
+    syncFloatingWindowSize(HeightRule::Force);
+    InvalidateRect(floatingWindow_, nullptr, FALSE);
+    saveMonitorFrame();
+}
+
+// Section 5: the visible frame in the logical px of the monitor it is on,
+// with that monitor's name. MonitorX/Y/Width are still written, in the
+// physical px they always held, for a build from before the suite.
+void App::saveMonitorFrame() {
+    if (!floatingWindow_) return;
+    const hypesuite::Rect frame = hypesuite::visibleFrame(floatingWindow_);
+    writeString(L"MonitorFrame", hypesuite::formatFrame(hypesuite::saveFrame(frame, hypesuite::monitors())));
+    RECT window{};
+    GetWindowRect(floatingWindow_, &window);
+    writeDword(L"MonitorX", static_cast<DWORD>(window.left));
+    writeDword(L"MonitorY", static_cast<DWORD>(window.top));
+    writeDword(L"MonitorWidth", static_cast<DWORD>(window.right - window.left));
 }
 
 void App::openConsole() {
@@ -1525,20 +1684,20 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             scheduleNextPoll(true);
         }
         return 0;
-    case WM_COMMAND:
-        switch (LOWORD(wParam)) {
-        case IdTrayShow: toggleMonitor(); return 0;
-        case IdTrayRefresh:
-            KillTimer(hwnd, kPollTimer);
-            refresh();
-            return 0;
-        case IdTrayConsole: openConsole(); return 0;
-        case IdTrayOptions: showOptions(); return 0;
-        case IdTrayQuit: DestroyWindow(hwnd); return 0;
-        default: break;
-        }
+    case WM_COMMAND: {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        runMenuCommand(LOWORD(wParam), cursor);
         return 0;
+    }
     case WM_DESTROY: {
+        // Section 5: saved at exit, and the window destroyed here rather than
+        // with the thread, so its properties are removed on WM_NCDESTROY.
+        if (floatingWindow_) {
+            if (IsWindowVisible(floatingWindow_)) saveMonitorFrame();
+            DestroyWindow(floatingWindow_);
+            floatingWindow_ = nullptr;
+        }
         KillTimer(hwnd, kPollTimer);
         KillTimer(hwnd, kRefreshWatchdogTimer);
         NOTIFYICONDATAW data{sizeof(data)};
@@ -1560,6 +1719,10 @@ LRESULT App::onTray(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 }
 
 LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == hypesuite::placeMessage() && message != 0) {
+        onPlace(lParam);
+        return 0;
+    }
     switch (message) {
     case WM_CREATE: {
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -1578,7 +1741,7 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_SIZE: InvalidateRect(hwnd, nullptr, FALSE); return 0;
     case WM_MOUSEWHEEL: {
         const int delta = MulDiv(GET_WHEEL_DELTA_WPARAM(wParam), 3 * kRowLabelHeight, WHEEL_DELTA);
-        const int offset = std::clamp(scrollOffset_ - delta, 0, contentHeight_ - logicalHeight_);
+        const int offset = std::clamp(scrollOffset_ - delta, 0, std::max(0, contentHeight_ - logicalHeight_));
         if (offset != scrollOffset_) {
             scrollOffset_ = offset;
             SendMessageW(tooltip_, TTM_TRACKACTIVATE, FALSE, 0);
@@ -1592,11 +1755,9 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
             POINT cursor{};
             GetCursorPos(&cursor);
             ScreenToClient(hwnd, &cursor);
-            switch (resizeEdgeAt(cursor)) {
-            case ResizeEdge::Right: SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE;
-            case ResizeEdge::Bottom: SetCursor(LoadCursorW(nullptr, IDC_SIZENS)); return TRUE;
-            case ResizeEdge::Corner: SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE)); return TRUE;
-            case ResizeEdge::None: break;
+            if (const LPCWSTR shape = hypesuite::cursorFor(resizeEdgesAt(cursor))) {
+                SetCursor(LoadCursorW(nullptr, shape));
+                return TRUE;
             }
             if (const auto* hit = hitAt(cursor); hit && rows_[hit->row].kind == RowKind::Status && state_ != ConnectionState::Connected) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -1605,44 +1766,32 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         }
         break;
     case WM_LBUTTONDOWN: {
-        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        GetCursorPos(&dragStart_);
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        if (const auto edge = resizeEdgeAt(point); edge != ResizeEdge::None) {
-            resizing_ = true;
-            resizeEdge_ = edge;
-            resizeCursorStart_ = dragStart_;
-            resizeStartWidth_ = rect.right - rect.left;
-        } else {
-            dragging_ = true;
-            windowStart_ = {rect.left, rect.top};
-        }
-        SetCapture(hwnd);
+        POINT screen{};
+        GetCursorPos(&screen);
+        drag_.begin(hwnd, screen, resizeEdgesAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
         return 0;
     }
     case WM_MOUSEMOVE: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const bool pastSlop = std::abs(static_cast<int>(cursor.x - dragStart_.x)) > kMonitorClickSlop
-            || std::abs(static_cast<int>(cursor.y - dragStart_.y)) > kMonitorClickSlop;
-        if (resizing_ && (wParam & MK_LBUTTON) && pastSlop) {
-            // The widget keeps its aspect ratio, so vertical drags are mapped back onto width.
-            const double aspect = static_cast<double>(logicalWidth_) / static_cast<double>(logicalHeight_);
-            const int dx = static_cast<int>(cursor.x - resizeCursorStart_.x);
-            const int dy = static_cast<int>(std::lround((cursor.y - resizeCursorStart_.y) * aspect));
-            int delta = dx;
-            if (resizeEdge_ == ResizeEdge::Bottom) delta = dy;
-            else if (resizeEdge_ == ResizeEdge::Corner) delta = std::abs(dx) >= std::abs(dy) ? dx : dy;
-            const int width = std::max(resizeStartWidth_ + delta, kMonitorMinWindowWidth);
-            const int height = std::max(1, static_cast<int>(std::lround(static_cast<double>(logicalHeight_) * width / static_cast<double>(logicalWidth_))));
-            SetWindowPos(hwnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            const int corner = std::max(4, static_cast<int>(std::lround(kMonitorCorner * monitorScale())));
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, width, height, corner, corner), TRUE);
-        } else if (dragging_ && (wParam & MK_LBUTTON) && pastSlop) {
-            SetWindowPos(hwnd, nullptr, windowStart_.x + cursor.x - dragStart_.x, windowStart_.y + cursor.y - dragStart_.y,
-                         0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (drag_.active() && (wParam & MK_LBUTTON)) {
+            POINT screen{};
+            GetCursorPos(&screen);
+            // Section 3: the module moves or widens the frame, holds the
+            // minimum, keeps a content window's height, and snaps unless
+            // Shift is down.
+            const hypesuite::Sizing sizing{hypesuite::Kind::Content,
+                std::max(1, hypesuite::roundAway(kMonitorMinWidth * scale_)), 1, 1.0, 1.0};
+            if (const auto rect = drag_.step(screen, sizing, kMonitorClickSlop)) {
+                SetWindowPos(hwnd, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                if (drag_.resizing()) {
+                    // A new width re-wraps the rows; the height follows them
+                    // when the drag ends.
+                    destroyMonitorBitmap();
+                    syncFloatingWindowSize();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
         } else if (!(wParam & MK_LBUTTON)) {
             activateTooltip(point);
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -1652,33 +1801,52 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_MOUSELEAVE: SendMessageW(tooltip_, TTM_TRACKACTIVATE, FALSE, 0); return 0;
     case WM_LBUTTONUP: {
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        const bool moved = std::abs(static_cast<int>(cursor.x - dragStart_.x)) > kMonitorClickSlop
-            || std::abs(static_cast<int>(cursor.y - dragStart_.y)) > kMonitorClickSlop;
-        const bool wasResizing = resizing_;
-        dragging_ = false;
-        resizing_ = false;
-        ReleaseCapture();
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        writeDword(L"MonitorX", static_cast<DWORD>(rect.left));
-        writeDword(L"MonitorY", static_cast<DWORD>(rect.top));
-        writeDword(L"MonitorWidth", static_cast<DWORD>(rect.right - rect.left));
-        if (wasResizing && moved) {
+        const bool wasResizing = drag_.resizing();
+        const bool moved = drag_.end();
+        if (moved) {
+            // Content that changed during the drag is taken up now.
             destroyMonitorBitmap();
             syncFloatingWindowSize();
             InvalidateRect(hwnd, nullptr, FALSE);
+            saveMonitorFrame();
+        } else if (!wasResizing) {
+            handleMonitorClick({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         }
-        if (!moved && !wasResizing) handleMonitorClick({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         return 0;
     }
     case WM_CAPTURECHANGED:
-        dragging_ = false;
-        resizing_ = false;
+        // Capture taken away mid-drag: the window stays where it got to, and
+        // that is saved like any other end of a drag.
+        if (drag_.active()) {
+            const bool moved = drag_.moved();
+            drag_.cancel();
+            if (moved) {
+                destroyMonitorBitmap();
+                syncFloatingWindowSize();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                saveMonitorFrame();
+            }
+        }
         return 0;
     case WM_LBUTTONDBLCLK: showOptions(); return 0;
-    case WM_RBUTTONUP: showTrayMenu(); return 0;
+    case WM_RBUTTONUP: {
+        POINT at{};
+        GetCursorPos(&at);
+        showWindowMenu(at);
+        return 0;
+    }
+    case WM_DPICHANGED:
+        onDpiChanged(*reinterpret_cast<const RECT*>(lParam));
+        return 0;
+    case WM_DISPLAYCHANGE:
+        recoverIfOffscreen();
+        break;
+    case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETWORKAREA) recoverIfOffscreen();
+        break;
+    case WM_NCDESTROY:
+        hypesuite::removeProperties(hwnd);
+        break;
     default: break;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);

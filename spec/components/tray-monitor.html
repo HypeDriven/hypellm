@@ -98,9 +98,10 @@ ctest --test-dir tray\build --output-on-failure
 </code></pre>
 <p>The executable is <code>tray\build\hypellm-monitor.exe</code>. It links only Windows
 system libraries (<code>winhttp</code>, <code>user32</code>, <code>gdi32</code>, <code>comctl32</code>, <code>dwmapi</code>, <code>uxtheme</code>,
-<code>advapi32</code>, <code>shell32</code>) and has no runtime dependency.</p>
-<p>The portable half — the JSON reader, the rate arithmetic, and the decision of
-what the monitor shows — builds and tests on any host, and a MinGW-w64
+<code>advapi32</code>, <code>shell32</code>) and has no runtime dependency. It is x64 only: the suite's
+Place message packs a rect into a 64-bit <code>lParam</code>.</p>
+<p>The portable half — the JSON reader, the rate arithmetic, the decision of
+what the monitor shows, and the Hype suite geometry — builds and tests on any host, and a MinGW-w64
 toolchain cross-compiles the whole application from Linux:</p>
 <pre><code class="language-sh">cmake -S tray -B tray/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE=&lt;file setting CMAKE_SYSTEM_NAME=Windows and the x86_64-w64-mingw32 compilers&gt;
@@ -227,6 +228,41 @@ the path without changing the choice.</p>
 <p>A router that is unreachable keeps the last known rows on screen, dimmed under
 a red status line; a rejected key tints the line orange, and clicking it opens
 Options.</p>
+<h2 id="hype-suite">Hype suite</h2>
+<p>The monitor is one of three apps — with hypefleet and HypeLimits — that share a
+look and arrange their floating windows together, under a contract kept beside
+the three repositories (<code>HYPE-SUITE.md</code>, v1). The geometry and window
+plumbing are the suite's shared C++ module, <code>tray/src/hype_suite.hpp</code> and
+<code>hype_suite.cpp</code>, which are byte-identical with HypeLimits' copy and are
+never edited here; the monitor's own glue is <code>src/window_place.cpp</code> and
+<code>src/native_windows.cpp</code>.</p>
+<ul>
+<li><strong>Look.</strong> Square corners, a 1 px border in the suite's line colour,
+no shadow, 97% opacity, and the suite's colour tokens: amber for recovering
+and rejected-key rows, the error red for unavailable ones, and the accent for
+the per-user and per-key bars. Context menus are drawn dark.</li>
+<li><strong>Size.</strong> The floating monitor is a <em>content</em> window: its width is
+yours, and its height is what its rows need at the monitor's scale. Dragging
+the left or right edge changes the width, which gives labels more room; it
+no longer zooms the text. When the rows change, the height changes and the
+top-left corner stays put. A window taller than the work area scrolls.</li>
+<li><strong>Snapping.</strong> Dragged or widened, the window's edges snap flush to
+other suite windows and to the work area within 10 px. Hold Shift to place
+it freely.</li>
+<li><strong>Auto tile.</strong> Right-clicking the monitor opens Refresh now, Open
+admin console and Options, then <strong>Auto tile</strong>, Hide Monitor and Quit. Auto
+tile lays out every visible suite window, from all three apps, on the
+monitor under the cursor. The tray menu has the same item.</li>
+<li><strong>Restore.</strong> The window reopens at the size and place it was closed
+at, on the same monitor at that monitor's scale. If that monitor is gone it
+uses the one that holds the window's centre, and failing that it is centred
+on the primary monitor. It is saved in <code>HKCU\Software\HypeLLM\Monitor</code> as
+<code>MonitorFrame</code> at the end of a drag, after Auto tile, when it is shown or
+hidden, and at exit. Positions saved by earlier builds (<code>MonitorX</code>,
+<code>MonitorY</code>, <code>MonitorWidth</code>) are still honoured, and are still written for
+them. If a display change leaves the window's centre off every monitor, it
+is brought back the same way.</li>
+</ul>
 <h2 id="priorities">Priorities</h2>
 <p>The process runs in <code>IDLE_PRIORITY_CLASS</code> with priority boost disabled, low
 memory priority and EcoQoS execution-speed throttling; the UI thread is
@@ -247,6 +283,14 @@ keys, stale rates dropping off, token-less rerank traffic still listed and
 ranked by request rate, machines named beside their models where two rows would
 otherwise read alike, and each failure state naming itself. <code>ctest</code> runs it on
 Windows and on Linux.</p>
+<p><code>tests/test_suite.cpp</code> covers the monitor's suite glue: positions from earlier
+builds restored as physical pixels rather than scaled a second time, a saved
+frame preferred over them, a height given by Auto tile kept until the rows
+change, a drag never leaving a stale height behind, and rounding half away
+from zero. Run with <code>--vectors</code>, it checks the shared module against the
+suite's reference vectors (layout, snapping and Place packing). ctest reads
+them from <code>../../hype-suite-vectors.json</code>, or from <code>HYPE_SUITE_VECTORS</code>, and
+reports the test as skipped, not passed, when the file is absent.</p>
 
       </article>
       <footer class="page-footer"><a href="../index.html">Wiki home</a><a href="#content">Back to top ↑</a></footer>
@@ -256,6 +300,7 @@ Windows and on Linux.</p>
 <li class="toc-level-2"><a href="#build">Build</a></li>
 <li class="toc-level-2"><a href="#connecting-it">Connecting it</a></li>
 <li class="toc-level-2"><a href="#what-it-shows-and-what-it-does-not">What it shows, and what it does not</a></li>
+<li class="toc-level-2"><a href="#hype-suite">Hype suite</a></li>
 <li class="toc-level-2"><a href="#priorities">Priorities</a></li>
 <li class="toc-level-2"><a href="#tests">Tests</a></li>
       </ol></details>

@@ -7,14 +7,23 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
 
-# The portable half: JSON reading, rate arithmetic, and what the monitor shows.
-# It builds and tests on any host, which is how the Linux checkout covers it.
+# The portable half: JSON reading, rate arithmetic, what the monitor shows,
+# the Hype suite module's geometry (layout, snapping, Place packing, restore)
+# and where this window opens. It builds and tests on any host, which is how
+# the Linux checkout covers it. hype_suite.hpp/.cpp are the suite's shared
+# module, byte-identical with HypeLimits' copy: never edit them here.
 add_library(hypellm_monitor_core
     src/json.cpp
     src/model.cpp
+    src/hype_suite.cpp
+    src/window_place.cpp
 )
 target_include_directories(hypellm_monitor_core PUBLIC src)
 target_compile_features(hypellm_monitor_core PUBLIC cxx_std_20)
+if(WIN32)
+    # hype_suite.cpp's window half.
+    target_link_libraries(hypellm_monitor_core PUBLIC user32 gdi32 comctl32 dwmapi)
+endif()
 
 if(MSVC)
     target_compile_options(hypellm_monitor_core PRIVATE /W4 /permissive- /utf-8)
@@ -49,4 +58,19 @@ if(BUILD_TESTING)
     add_executable(hypellm_monitor_tests tests/test_core.cpp)
     target_link_libraries(hypellm_monitor_tests PRIVATE hypellm_monitor_core)
     add_test(NAME hypellm_monitor_core_tests COMMAND hypellm_monitor_tests)
+
+    add_executable(hypellm_monitor_suite_tests tests/test_suite.cpp)
+    target_link_libraries(hypellm_monitor_suite_tests PRIVATE hypellm_monitor_core)
+    add_test(NAME hypellm_monitor_suite_tests COMMAND hypellm_monitor_suite_tests)
+
+    # The suite's shared reference vectors sit beside its contract, outside this
+    # repository. Absent, the test is reported as skipped rather than passed.
+    if(DEFINED ENV{HYPE_SUITE_VECTORS})
+        set(_hype_suite_vectors_default "$ENV{HYPE_SUITE_VECTORS}")
+    else()
+        set(_hype_suite_vectors_default "${CMAKE_CURRENT_SOURCE_DIR}/../../hype-suite-vectors.json")
+    endif()
+    set(HYPE_SUITE_VECTORS "${_hype_suite_vectors_default}" CACHE FILEPATH "Hype suite reference vectors")
+    add_test(NAME hypellm_monitor_suite_vectors COMMAND hypellm_monitor_suite_tests --vectors "${HYPE_SUITE_VECTORS}")
+    set_tests_properties(hypellm_monitor_suite_vectors PROPERTIES SKIP_RETURN_CODE 77)
 endif()
