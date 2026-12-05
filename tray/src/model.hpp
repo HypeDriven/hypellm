@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -199,7 +200,9 @@ struct RateBook {
     void clear();
 };
 
-enum class RowKind { Status, Heading, Request, Model, Principal, Key };
+// `ModelGroup` is one row per model, summing its machines; `Model` is one
+// machine's row under it, listed only while the group is expanded.
+enum class RowKind { Status, Heading, Request, Model, Principal, Key, ModelGroup };
 
 struct MonitorRow {
     RowKind kind{RowKind::Status};
@@ -214,6 +217,11 @@ struct MonitorRow {
     // operator reads the panel as the second question.
     Availability availability{Availability::Unknown};
     std::string tooltip;
+    // Model groups and the machine rows under them: the model's name, which
+    // is what a click toggles.
+    std::string group;
+    // Model groups only: whether its machine rows are listed below it.
+    bool expanded{false};
 };
 
 struct MonitorOptions {
@@ -227,6 +235,10 @@ struct MonitorOptions {
     bool showAllModels{true};
     bool showPrincipals{true};
     bool showKeys{true};
+    // The models whose machine rows are listed under their group row.
+    std::set<std::string, std::less<>> expandedModels;
+    // Every model expanded: the copied text, which should carry the detail.
+    bool expandAll{false};
 };
 
 struct MonitorInput {
@@ -281,6 +293,10 @@ struct TraySummary {
 [[nodiscard]] std::string formatCount(std::uint64_t value);
 [[nodiscard]] std::string_view connectionStateName(ConnectionState state);
 [[nodiscard]] std::string modelLabel(const TargetActivity& target, const std::vector<TargetInfo>& targets);
+// The model a target serves, which is what its row is grouped under: the
+// listing's model, or the part of the identifier after the colon when no
+// listing was fetched.
+[[nodiscard]] std::string modelName(const TargetActivity& target, const std::vector<TargetInfo>& targets);
 // The machine behind a target: its provider, or the part of the identifier
 // before the colon when no listing was fetched. Appended to a label that two
 // rows would otherwise share.

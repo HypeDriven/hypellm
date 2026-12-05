@@ -4,12 +4,19 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <set>
 #include <string>
 
 using namespace hypellm_monitor;
 
 namespace {
 int failures = 0;
+
+// Every model expanded, so each machine's row is listed under its group.
+MonitorOptions expanded(MonitorOptions options = {}) {
+    options.expandAll = true;
+    return options;
+}
 
 void check(bool condition, const std::string& message) {
     if (!condition) {
@@ -299,7 +306,7 @@ int main() {
             {"request_id":"second", "key_id":"same-key", "model":"inkling-2-mini", "estimated_output_tokens_per_second":0},
             {"request_id":"third", "model":"qwen3.8-27b", "target":"spark-b"}
         ]})"));
-        const auto rows = buildMonitorRows(input, {});
+        const auto rows = buildMonitorRows(input, expanded());
         check(rows.size() == 4 && rows[1].kind == RowKind::Request && rows[2].kind == RowKind::Request &&
               rows[1].label == rows[2].label && rows[1].label.find("inkling-2-mini") != std::string::npos &&
               rows[1].tooltip.find("first") != std::string::npos && rows[2].tooltip.find("second") != std::string::npos,
@@ -311,7 +318,7 @@ int main() {
         check(geometry.heights.size() == 4 && geometry.heights[1] == kRowLabelHeight + 2,
               "request rows leave no space for an occupancy bar");
         input.state = ConnectionState::Unreachable;
-        const auto stale = buildMonitorRows(input, {});
+        const auto stale = buildMonitorRows(input, expanded());
         check(std::none_of(stale.begin(), stale.end(), [](const auto& row) { return row.kind == RowKind::Request; }),
               "failed refresh does not display stale requests as in flight");
     }
@@ -330,7 +337,7 @@ int main() {
         input.rates = &rates;
         input.now = 10000;
 
-        auto rows = buildMonitorRows(input, {});
+        auto rows = buildMonitorRows(input, expanded());
         std::size_t models = 0, users = 0, keys = 0, headings = 0;
         for (const auto& row : rows) {
             if (row.kind == RowKind::Model) ++models;
@@ -340,7 +347,7 @@ int main() {
         }
         check(models == 3, "every visible target is listed, not only the ones with traffic");
         check(headings == 3 && users == 2 && keys == 1, "users and keys each get a section");
-        check(rows.size() > 1 && rows[1].kind == RowKind::Model && rows[1].label == "llamacpp · qwen3-30b-a3b" && rows[1].active,
+        check(rows.size() > 2 && rows[1].kind == RowKind::ModelGroup && rows[2].kind == RowKind::Model && rows[2].label == "llamacpp" && rows[2].active,
               "the busiest model is first and drawn active");
         check(rows[1].caption.rfind("2/4 +1 queued", 0) == 0, "model caption shows occupancy and queue");
         check(rows[1].caption.find("200 tok/s") != std::string::npos, "model caption carries the target's rate");
@@ -360,14 +367,14 @@ int main() {
 
         MonitorOptions onlyBusy;
         onlyBusy.showAllModels = false;
-        rows = buildMonitorRows(input, onlyBusy);
+        rows = buildMonitorRows(input, expanded(onlyBusy));
         models = 0;
         for (const auto& row : rows) if (row.kind == RowKind::Model) ++models;
         check(models == 2, "the narrowed list keeps only the targets with traffic");
 
         MonitorOptions noKeys;
         noKeys.showKeys = false;
-        rows = buildMonitorRows(input, noKeys);
+        rows = buildMonitorRows(input, expanded(noKeys));
         keys = 0;
         for (const auto& row : rows) if (row.kind == RowKind::Key) ++keys;
         check(keys == 0, "keys can be hidden");
@@ -377,7 +384,7 @@ int main() {
         scoped.tenantWide = false;
         scoped.keys.clear();
         input.usage = scoped;
-        rows = buildMonitorRows(input, {});
+        rows = buildMonitorRows(input, expanded());
         keys = 0;
         for (const auto& row : rows) if (row.kind == RowKind::Key) ++keys;
         check(keys == 0, "a principal-scoped key gets no key section");
@@ -387,11 +394,11 @@ int main() {
         // because they are still targets, which is the question that section
         // answers.
         input.now = 200000;
-        rows = buildMonitorRows(input, {});
+        rows = buildMonitorRows(input, expanded());
         users = 0; models = 0;
         for (const auto& row : rows) { if (row.kind == RowKind::Principal) ++users; if (row.kind == RowKind::Model) ++models; }
         check(users == 0 && models == 3, "stale rates drop off while the targets themselves stay listed");
-        rows = buildMonitorRows(input, onlyBusy);
+        rows = buildMonitorRows(input, expanded(onlyBusy));
         models = 0;
         for (const auto& row : rows) if (row.kind == RowKind::Model) ++models;
         check(models == 2, "narrowed to traffic, a stale rate still leaves the in-flight targets");
@@ -405,12 +412,12 @@ int main() {
         TrafficSnapshot quiet = *traffic;
         for (auto& target : quiet.targets) { target.inFlight = 0; target.queued = 0; target.activeStreams = 0; }
         idle.traffic = quiet;
-        rows = buildMonitorRows(idle, onlyBusy);
+        rows = buildMonitorRows(idle, expanded(onlyBusy));
         check(rows.size() == 1 && rows[0].kind == RowKind::Status && rows[0].label.rfind("Idle", 0) == 0,
               "narrowed to traffic, an idle router says so");
-        rows = buildMonitorRows(idle, {});
+        rows = buildMonitorRows(idle, expanded());
         const MonitorRow* quietQwen = nullptr;
-        for (const auto& row : rows) if (row.kind == RowKind::Model && row.label == "llamacpp · qwen3-30b-a3b") quietQwen = &row;
+        for (const auto& row : rows) if (row.kind == RowKind::Model && row.label == "llamacpp") quietQwen = &row;
         check(quietQwen, "an enabled target with nothing in flight is still listed");
         check(quietQwen && quietQwen->availability == Availability::Ready && quietQwen->caption.find("ready") != std::string::npos,
               "a quiet enabled target reads as ready, not as an empty bar");
@@ -432,7 +439,7 @@ int main() {
             listing[1].breakerState = "open";
             listing.push_back({"openai-gpt", "gpt-5", "openai", "enabled", "half_open", false, false});
             broken.targets = listing;
-            const auto brokenRows = buildMonitorRows(broken, onlyBusy);
+            const auto brokenRows = buildMonitorRows(broken, expanded(onlyBusy));
             const MonitorRow* drained = nullptr;
             const MonitorRow* failing = nullptr;
             const MonitorRow* recovering = nullptr;
@@ -440,9 +447,9 @@ int main() {
             for (const auto& row : brokenRows) {
                 if (row.kind == RowKind::Heading && row.label.rfind("Models", 0) == 0) heading = &row;
                 if (row.kind != RowKind::Model) continue;
-                if (row.label == "llamacpp · qwen3-30b-a3b") drained = &row;
-                if (row.label == "anthropic · claude-sonnet-5") failing = &row;
-                if (row.label == "openai · gpt-5") recovering = &row;
+                if (row.label == "llamacpp") drained = &row;
+                if (row.label == "anthropic") failing = &row;
+                if (row.label == "openai") recovering = &row;
             }
             check(drained && failing && recovering,
                   "a withdrawn, a failing and a recovering target are listed even when the list is narrowed to traffic");
@@ -459,13 +466,13 @@ int main() {
             auto quarantinedListing = targets;
             quarantinedListing[0].quarantined = true;
             quarantined.targets = quarantinedListing;
-            const auto quarantinedRows = buildMonitorRows(quarantined, {});
+            const auto quarantinedRows = buildMonitorRows(quarantined, expanded());
             const MonitorRow* first = nullptr;
             const MonitorRow* held = nullptr;
             for (const auto& row : quarantinedRows) {
                 if (row.kind != RowKind::Model) continue;
                 if (!first) first = &row;
-                if (row.label == "llamacpp · qwen3-30b-a3b") held = &row;
+                if (row.label == "llamacpp") held = &row;
             }
             check(held && held->availability == Availability::Unavailable && held->caption.find("quarantined") != std::string::npos,
                   "an operator quarantine outranks a closed breaker");
@@ -483,13 +490,13 @@ int main() {
             noCapacity.traffic = unavailable;
             noCapacity.targets = targets;
             noCapacity.now = 10000;
-            const auto capacityless = buildMonitorRows(noCapacity, {});
+            const auto capacityless = buildMonitorRows(noCapacity, expanded());
             std::size_t listed = 0;
             const MonitorRow* row = nullptr;
             for (const auto& candidate : capacityless) {
                 if (candidate.kind != RowKind::Model) continue;
                 ++listed;
-                if (candidate.label == "llamacpp · qwen3-30b-a3b") row = &candidate;
+                if (candidate.label == "llamacpp") row = &candidate;
             }
             check(listed == 2, "a router with no admission controller still lists its targets");
             check(row && row->caption == "ready" && !row->fraction,
@@ -499,14 +506,14 @@ int main() {
         }
 
         MonitorInput unconfigured;
-        rows = buildMonitorRows(unconfigured, {});
+        rows = buildMonitorRows(unconfigured, expanded());
         check(rows.size() == 1 && rows[0].label.find("Options") != std::string::npos, "an unconfigured monitor points to Options");
 
         MonitorInput down = input;
         down.now = 10000;
         down.state = ConnectionState::Unreachable;
         down.diagnostic = "connect refused";
-        rows = buildMonitorRows(down, {});
+        rows = buildMonitorRows(down, expanded());
         check(!rows.empty() && rows.back().kind == RowKind::Status && rows.back().label.find("unreachable") != std::string::npos
               && rows.back().tooltip == "connect refused", "an unreachable router keeps the last data and says so");
         bool keptModels = false;
@@ -515,7 +522,7 @@ int main() {
 
         MonitorInput rejected;
         rejected.state = ConnectionState::AuthenticationRequired;
-        rows = buildMonitorRows(rejected, {});
+        rows = buildMonitorRows(rejected, expanded());
         check(rows.size() == 1 && rows[0].label.find("Key rejected") != std::string::npos, "a rejected key is named as such");
     }
 
@@ -538,14 +545,14 @@ int main() {
         input.rates = &rates;
         input.now = 10000;
 
-        const auto rows = buildMonitorRows(input, {});
+        const auto rows = buildMonitorRows(input, expanded());
         const MonitorRow* spark = nullptr;
         const MonitorRow* carol = nullptr;
         const MonitorRow* dave = nullptr;
         const MonitorRow* spark2 = nullptr;
         for (const auto& row : rows) {
-            if (row.kind == RowKind::Model && row.label == "semif-spark · Qwen3.5-4B-Q6_K") spark = &row;
-            if (row.kind == RowKind::Model && row.label == "semif-spark2 · Qwen3.5-4B-Q6_K") spark2 = &row;
+            if (row.kind == RowKind::Model && row.label == "semif-spark") spark = &row;
+            if (row.kind == RowKind::Model && row.label == "semif-spark2") spark2 = &row;
             if (row.kind == RowKind::Principal && row.label == "carol") carol = &row;
             if (row.kind == RowKind::Principal && row.label == "dave") dave = &row;
         }
@@ -554,7 +561,7 @@ int main() {
         check(spark && spark->tooltip.rfind("semif-spark · Qwen3.5-4B-Q6_K (semif-spark:qwen35-4b)", 0) == 0,
               "the tooltip names the row and the target identifier it stands for");
         bool thirdScorer = false;
-        for (const auto& row : rows) if (row.kind == RowKind::Model && row.label == "semif-1080 · Qwen3.5-4B-Q4_K_M") thirdScorer = true;
+        for (const auto& row : rows) if (row.kind == RowKind::Model && row.label == "semif-1080") thirdScorer = true;
         check(thirdScorer, "every scorer names its machine, not only the pair that share a model name");
         check(spark && spark->caption.find("180 req/min") != std::string::npos,
               "a token-less model is captioned by its request rate");
@@ -573,6 +580,49 @@ int main() {
         const auto summary = traySummary(input);
         check(summary.tooltip.find("req/min") != std::string::npos,
               "the tray tooltip reports request rate when no tokens are moving");
+        // One row per model: the two Sparks serve the same weights, so they
+        // are one row summing both, and neither machine is listed until the
+        // row is expanded.
+        const auto collapsed = buildMonitorRows(input, {});
+        std::vector<const MonitorRow*> groups;
+        std::size_t machines = 0;
+        for (const auto& row : collapsed) {
+            if (row.kind == RowKind::ModelGroup) groups.push_back(&row);
+            if (row.kind == RowKind::Model) ++machines;
+        }
+        check(groups.size() == 2 && machines == 0, "collapsed, there is one row per model and no machine rows");
+        std::erase_if(groups, [](const MonitorRow* row) { return row->group != "Qwen3.5-4B-Q6_K"; });
+        check(!groups.empty() && groups[0]->label == "\u25B8 Qwen3.5-4B-Q6_K \u00D72" && groups[0]->group == "Qwen3.5-4B-Q6_K",
+              "a model served by two machines is one row, labelled with its machine count");
+        check(!groups.empty() && groups[0]->caption.rfind("0/2 \u00B7 204 req/min", 0) == 0,
+              "a model row sums its machines' load, capacity and speed, got " + (groups.empty() ? std::string() : groups[0]->caption));
+
+        MonitorOptions open;
+        open.expandedModels.insert("Qwen3.5-4B-Q6_K");
+        const auto opened = buildMonitorRows(input, open);
+        std::size_t at = 0;
+        while (at < opened.size() && opened[at].group != "Qwen3.5-4B-Q6_K") ++at;
+        check(at + 2 < opened.size() && opened[at].expanded && opened[at].label.rfind("\u25BE ", 0) == 0
+                  && opened[at + 1].kind == RowKind::Model && opened[at + 2].kind == RowKind::Model
+                  && std::set<std::string>{opened[at + 1].label, opened[at + 2].label} == std::set<std::string>{"semif-spark", "semif-spark2"},
+              "an expanded model lists each of its machines directly under it");
+        bool otherOpened = false;
+        for (const auto& row : opened) if (row.kind == RowKind::Model && row.label == "semif-1080") otherOpened = true;
+        check(!otherOpened, "expanding one model leaves the others collapsed");
+
+        // One of the two machines failing: the model still serves, so it is
+        // drawn as recovering rather than ready or down, and says how many.
+        std::string degradedTargets = kRerankTargets;
+        const std::string closed = "\"provider\":\"semif-spark2\",\"model\":\"Qwen3.5-4B-Q6_K\",\"state\":\"enabled\",\"local\":true,\"cost_class\":0,\"breaker_state\":\"closed\"";
+        degradedTargets.replace(degradedTargets.find(closed), closed.size(),
+                                "\"provider\":\"semif-spark2\",\"model\":\"Qwen3.5-4B-Q6_K\",\"state\":\"enabled\",\"local\":true,\"cost_class\":0,\"breaker_state\":\"open\"");
+        MonitorInput degraded = input;
+        degraded.targets = parseTargets(*parseJson(degradedTargets));
+        const MonitorRow* partial = nullptr;
+        const auto degradedRows = buildMonitorRows(degraded, {});
+        for (const auto& row : degradedRows) if (row.kind == RowKind::ModelGroup && row.group == "Qwen3.5-4B-Q6_K") partial = &row;
+        check(partial && partial->availability == Availability::Recovering && partial->caption.find("1 of 2 not available") != std::string::npos,
+              "a model with one of two machines down is drawn as partly available");
     }
 
     // Tray summary.

@@ -68,6 +68,7 @@ constexpr auto kThreadPowerThrottlingClass = static_cast<THREAD_INFORMATION_CLAS
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -97,6 +98,8 @@ constexpr int kMonitorFontPx = hypesuite::kBodyFontPx;
 constexpr int kMonitorSmallFontPx = hypesuite::kSmallFontPx;
 constexpr int kMonitorClickSlop = 4;
 constexpr DWORD kDefaultPollSeconds = 2;
+// Bounds what the registry value can make the monitor hold.
+constexpr std::size_t kMaxExpandedModels = 64;
 constexpr DWORD kDefaultWindowSeconds = 60;
 constexpr std::size_t kMaxBodyBytes = 4 * 1024 * 1024;
 
@@ -529,6 +532,7 @@ private:
     const MonitorHit* hitAt(POINT client) const;
     void activateTooltip(POINT clientPoint);
     void handleMonitorClick(POINT client);
+    void toggleModel(const std::string& name);
 
     // Hype suite participation: section 2 properties, section 4 Place, and
     // section 5 save and restore.
@@ -598,6 +602,9 @@ private:
 
     // Monitor rendering.
     std::vector<MonitorRow> rows_;
+    // The models whose machines are listed under their row, kept across
+    // restarts in the registry as one name per line.
+    std::set<std::string, std::less<>> expandedModels_;
     std::vector<MonitorHit> hits_;
     std::vector<int> rowTops_;
     std::vector<int> rowHeights_;
@@ -656,6 +663,16 @@ void App::loadSettings() {
     pollSeconds_ = std::clamp<DWORD>(readDword(L"PollSeconds", kDefaultPollSeconds), 1, 3600);
     windowSeconds_ = std::clamp<DWORD>(readDword(L"RateWindowSeconds", kDefaultWindowSeconds), 5, 3600);
     rates_.setWindow(static_cast<Millis>(windowSeconds_) * 1000);
+    expandedModels_.clear();
+    {
+        const std::string names = narrow(readString(L"ExpandedModels", L""));
+        std::size_t start = 0;
+        while (start < names.size() && expandedModels_.size() < kMaxExpandedModels) {
+            const std::size_t end = std::min(names.find('\n', start), names.size());
+            if (end > start) expandedModels_.insert(names.substr(start, end - start));
+            start = end + 1;
+        }
+    }
     if (!endpoint_ || !keyPresent_) {
         state_ = ConnectionState::NotConfigured;
     } else if (state_ == ConnectionState::NotConfigured) {
@@ -750,6 +767,7 @@ MonitorOptions App::monitorOptions() const {
     options.showAllModels = readDword(L"ShowAllModels", 1) != 0;
     options.showPrincipals = readDword(L"ShowUsers", 1) != 0;
     options.showKeys = readDword(L"ShowKeys", 1) != 0;
+    options.expandedModels = expandedModels_;
     return options;
 }
 
@@ -881,6 +899,7 @@ constexpr int kHeadingHeight = kRowHeadingHeight;
 constexpr int kLabelHeight = kRowLabelHeight;
 constexpr int kBarHeight = kRowBarHeight;
 constexpr int kSidePad = 10;
+constexpr int kMachineIndent = 14;
 
 HFONT makeFont(int px, int weight = FW_NORMAL) {
     return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
@@ -913,6 +932,7 @@ void App::layoutMonitor() {
                 need += static_cast<int>(captionSize.cx) + 14;
             }
             if (row.kind == RowKind::Status) need = std::min(need, 260);
+            if (row.kind == RowKind::Model) need += kMachineIndent;
             maxText = std::max(maxText, need);
         }
         // What the rows would like, advertised as the preferred width; the
@@ -1096,15 +1116,17 @@ void App::renderMonitorBitmap() {
             // narrow window must end in an ellipsis rather than paint over the
             // rate to its right. The machine leads, so what survives the cut is
             // the half that says which target this is.
-            RECT labelRect = scaled({kSidePad, y, logicalWidth_ - kSidePad - captionWidth, y + kLabelHeight});
+            // A machine row sits indented under its model's row.
+            const int indent = row.kind == RowKind::Model ? kMachineIndent : 0;
+            RECT labelRect = scaled({kSidePad + indent, y, logicalWidth_ - kSidePad - captionWidth, y + kLabelHeight});
             DrawTextW(mem, label.c_str(), -1, &labelRect, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             if (row.kind == RowKind::Request) break;
-            RECT bar = scaled({kSidePad + 2, y + kLabelHeight + 1, logicalWidth_ - kSidePad - 2, y + kLabelHeight + 1 + kBarHeight});
+            RECT bar = scaled({kSidePad + 2 + indent, y + kLabelHeight + 1, logicalWidth_ - kSidePad - 2, y + kLabelHeight + 1 + kBarHeight});
             fill(bar, row.active ? kTrackActive : kTrackIdle);
             if (row.fraction) {
                 RECT filled = bar;
                 filled.right = filled.left + static_cast<LONG>((filled.right - filled.left) * std::clamp(*row.fraction, 0.0, 1.0));
-                RgbColor color = row.kind == RowKind::Model ? utilisationColor(*row.fraction)
+                RgbColor color = row.kind == RowKind::Model || row.kind == RowKind::ModelGroup ? utilisationColor(*row.fraction)
                                                              : RgbColor{GetRValue(kThroughputFill), GetGValue(kThroughputFill), GetBValue(kThroughputFill)};
                 color = applyActivity(color, row.active);
                 fill(filled, RGB(color.red, color.green, color.blue));
@@ -1171,8 +1193,34 @@ void App::activateTooltip(POINT clientPoint) {
 
 void App::handleMonitorClick(POINT client) {
     const auto* found = hitAt(client);
-    if (!found || rows_[found->row].kind != RowKind::Status) return;
+    if (!found) return;
+    const MonitorRow& row = rows_[found->row];
+    if (row.kind == RowKind::ModelGroup) {
+        toggleModel(row.group);
+        return;
+    }
+    if (row.kind != RowKind::Status) return;
     if (state_ != ConnectionState::Connected) showOptions();
+}
+
+// A model row lists or hides its machines. The window's height follows the
+// rows from its top edge; the choice is saved so it survives a restart.
+void App::toggleModel(const std::string& name) {
+    if (!expandedModels_.erase(name)) {
+        if (expandedModels_.size() >= kMaxExpandedModels) return;
+        expandedModels_.insert(name);
+    }
+    std::string joined;
+    for (const auto& model : expandedModels_) {
+        if (!joined.empty()) joined += '\n';
+        joined += model;
+    }
+    writeString(L"ExpandedModels", wide(joined));
+    SendMessageW(tooltip_, TTM_TRACKACTIVATE, FALSE, 0);
+    rebuildRows();
+    destroyMonitorBitmap();
+    syncFloatingWindowSize();
+    InvalidateRect(floatingWindow_, nullptr, FALSE);
 }
 
 HICON App::createGaugeIcon(const TraySummary& summary) {
@@ -1514,9 +1562,16 @@ std::wstring App::statusReport() const {
     }
     if (usage_ && usage_->truncated) text += L"The router's usage breakdown is truncated; some users are folded into an unattributed remainder.\r\n";
     text += L"\r\n";
-    for (const auto& row : rows_) {
+    MonitorOptions everything = monitorOptions();
+    everything.expandAll = true;
+    for (const auto& row : buildMonitorRows(monitorInput(), everything)) {
         switch (row.kind) {
         case RowKind::Heading: text += L"[" + wide(row.label) + L"]\r\n"; break;
+        case RowKind::Model:
+            text += L"      " + wide(row.label);
+            if (!row.caption.empty()) text += L"  —  " + wide(row.caption);
+            text += L"\r\n";
+            break;
         case RowKind::Status: text += wide(row.label) + L"\r\n"; break;
         default:
             text += L"  " + wide(row.label);
@@ -1763,7 +1818,8 @@ LRESULT App::onFloating(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
                 SetCursor(LoadCursorW(nullptr, shape));
                 return TRUE;
             }
-            if (const auto* hit = hitAt(cursor); hit && rows_[hit->row].kind == RowKind::Status && state_ != ConnectionState::Connected) {
+            if (const auto* hit = hitAt(cursor);
+                hit && (rows_[hit->row].kind == RowKind::ModelGroup || (rows_[hit->row].kind == RowKind::Status && state_ != ConnectionState::Connected))) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }

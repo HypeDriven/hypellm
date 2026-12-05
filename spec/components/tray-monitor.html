@@ -83,8 +83,9 @@ style of HypeLimits, its sibling allowance monitor: one compact floating
 monitor, a gauge glyph in the tray, and a process that stays at the
 bottom of every scheduler the OS has.</p>
 <p>It shows <strong>which models are going through the router right now</strong> — one row per
-target with requests in flight, queued, or streaming, as a bar of occupancy
-against the target's concurrency limit — and <strong>tokens per second per user and
+model with its load, capacity and speed, as a bar of occupancy against the
+summed concurrency limit of the machines serving it, and a click on the row
+lists each machine under it — and <strong>tokens per second per user and
 per key</strong>, ranked, with the fastest as the full bar.</p>
 <p>It is the fourth reference component in this repository that lives outside
 the workspace, beside <code>agent/</code>, <code>verifier/</code> and <code>supervisor/</code>, and like them it is deliberately not a workspace
@@ -129,8 +130,18 @@ prefix from the address.</p>
 contact and occasionally after.</p>
 <ul>
 <li>
-<p><strong>Models.</strong> One row per target the key can see: what it is, whether it can
+<p><strong>Models.</strong> One row per model, and under it, when the row is clicked, one
+row per target the key can see serving that model: what it is, whether it can
 serve, and what it is doing, in that order.</p>
+<p>A model row sums its machines: in flight over the summed concurrency limit,
+anything queued, and the summed rate. Its label carries the machine count
+(<code>× 2</code>) when more than one machine serves it, and a triangle that points down
+while its machines are listed. It is drawn ready when every machine is, amber with
+<em>1 of 2 not available</em> when some are, and red when none can serve. Its tooltip lists
+each machine's figures. Clicking it lists or hides the machines; which models are
+expanded is saved in the registry (<code>ExpandedModels</code>), and copying the details
+always includes every machine. Everything below describes the machine rows; a
+model row's figures are their sums.</p>
 <p><em>Whether it can serve</em> comes from <code>/targets</code> — the administrative state now
 in force, the worst circuit-breaker state across the target's operations, and
 the quarantine flag. A target that is enabled with a closed breaker is
@@ -152,18 +163,17 @@ but named as declared-only in the tooltip. A row also carries its rate when
 tokens, because a SemIf scorer answers with scores and reports no output
 tokens at all: a rerank target tested for token throughput would never appear,
 and its calls are far too short to be caught in flight by a two-second poll.</p>
-<p>Rows are ordered busy, then moving, then ready, then recovering, then
-unavailable, then unknown; the heading counts what is not available.
+<p>Machine rows are ordered busy, then moving, then ready, then recovering, then
+unavailable, then unknown, and a model row sits where its first machine would;
+the heading counts the machines that are not available.
 <strong>List every model, not only the busy ones</strong> is on by default and can be
 turned off in Options, which narrows the list to targets with traffic —
 except that a target which is not available is listed either way, since a
 broken target has no traffic to be found by.</p>
-<p>Each row is labelled <em>machine · model</em>, from the target's provider and model
-name, because a model name is not an identifier here: two machines run the
-same quantisation of the same weights, and a row reading only
-<code>Qwen3.5-4B-Q6_K</code> names neither of them. The machine leads so that it is what
-survives when a narrow window ellipsises the label; the tooltip carries the
-target identifier in full.</p>
+<p>A machine row is labelled by the target's provider, indented under its model,
+because a model name is not an identifier here: two machines run the same
+quantisation of the same weights. The tooltip names both, <em>machine · model</em>,
+and carries the target identifier in full.</p>
 <p>A router that exposes no admission controller to the management API reports
 no occupancy at all. The section then lists the targets and their
 availability with no figures and no bars, rather than disappearing.</p>
@@ -283,8 +293,8 @@ an unrecognised administrative state never read as ready, ready ranked above
 quarantined, a router with no admission controller still listing its targets
 with no figures, users ranked, keys shortened and hidden for principal-scoped
 keys, stale rates dropping off, token-less rerank traffic still listed and
-ranked by request rate, machines named beside their models where two rows would
-otherwise read alike, and each failure state naming itself. <code>ctest</code> runs it on
+ranked by request rate, one row per model summing its machines and listing them
+only when expanded, a model with some machines down drawn as partly available, and each failure state naming itself. <code>ctest</code> runs it on
 Windows and on Linux.</p>
 <p><code>tests/test_suite.cpp</code> covers the monitor's suite glue: positions from earlier
 builds restored as physical pixels rather than scaled a second time, a saved

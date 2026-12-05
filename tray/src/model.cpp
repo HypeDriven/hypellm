@@ -353,6 +353,15 @@ std::string modelLabel(const TargetActivity& target, const std::vector<TargetInf
     return target.id;
 }
 
+std::string modelName(const TargetActivity& target, const std::vector<TargetInfo>& targets) {
+    for (const auto& info : targets) {
+        if (info.id == target.id && !info.model.empty()) return info.model;
+    }
+    const auto colon = target.id.find(':');
+    if (colon != std::string::npos && colon + 1 < target.id.size()) return target.id.substr(colon + 1);
+    return target.id;
+}
+
 std::string modelQualifier(const TargetActivity& target, const std::vector<TargetInfo>& targets) {
     for (const auto& info : targets) {
         if (info.id == target.id && !info.provider.empty()) return info.provider;
@@ -461,7 +470,7 @@ std::vector<RatedRow> ratedRows(const std::vector<UsageCounter>& counters, const
 std::vector<MonitorRow> buildMonitorRows(const MonitorInput& input, const MonitorOptions& options) {
     std::vector<MonitorRow> rows;
     auto status = [&](std::string text, std::string tooltip = {}) {
-        rows.push_back({RowKind::Status, std::move(text), "", std::nullopt, false, Availability::Unknown, std::move(tooltip)});
+        rows.push_back({RowKind::Status, std::move(text), "", std::nullopt, false, Availability::Unknown, std::move(tooltip), "", false});
     };
     if (input.state == ConnectionState::NotConfigured) {
         status("Set the router address and key in Options");
@@ -483,7 +492,7 @@ std::vector<MonitorRow> buildMonitorRows(const MonitorInput& input, const Monito
 
     if (input.state == ConnectionState::Connected && input.traffic && !input.traffic->requests.empty()) {
         anything = true;
-        rows.push_back({RowKind::Heading, "In-flight requests", "", std::nullopt, false, Availability::Unknown, ""});
+        rows.push_back({RowKind::Heading, "In-flight requests", "", std::nullopt, false, Availability::Unknown, "", "", false});
         for (const auto& request : input.traffic->requests) {
             MonitorRow row;
             row.kind = RowKind::Request;
@@ -588,15 +597,19 @@ std::vector<MonitorRow> buildMonitorRows(const MonitorInput& input, const Monito
             }
             std::string heading = "Models";
             if (unavailable > 0) heading += " — " + std::to_string(unavailable) + " not available";
-            rows.push_back({RowKind::Heading, std::move(heading), "", std::nullopt, false, Availability::Unknown, ""});
-            for (const auto& candidate : models) {
+            rows.push_back({RowKind::Heading, std::move(heading), "", std::nullopt, false, Availability::Unknown, "", "", false});
+            // One row per model, summing the machines that serve it; a click
+            // lists each machine under it. Groups take the order of their best
+            // machine, so the sort above still decides what comes first.
+            auto machineRow = [&](const Candidate& candidate) {
                 const TargetActivity* target = candidate.target;
                 // Not `status`: that name is the status-row helper above.
                 const TargetStatus& report = candidate.status;
                 const std::optional<Rate>& rate = candidate.rate;
                 MonitorRow row;
                 row.kind = RowKind::Model;
-                row.label = modelLabel(*target, input.targets);
+                row.label = modelQualifier(*target, input.targets);
+                row.group = modelName(*target, input.targets);
                 row.availability = report.availability;
 
                 std::vector<std::string> parts;
@@ -624,7 +637,7 @@ std::vector<MonitorRow> buildMonitorRows(const MonitorInput& input, const Monito
                 row.fraction = target->utilisation();
                 row.active = target->busy();
                 const UsageCounter* totals = input.usage ? find(input.usage->targets, target->id) : nullptr;
-                row.tooltip = row.label + " (" + target->id + ")\r\n";
+                row.tooltip = modelLabel(*target, input.targets) + " (" + target->id + ")\r\n";
                 if (occupancyKnown) {
                     row.tooltip += std::to_string(target->inFlight) + " in flight";
                     if (target->maxConcurrency > 0) {
@@ -637,7 +650,108 @@ std::vector<MonitorRow> buildMonitorRows(const MonitorInput& input, const Monito
                 }
                 if (!report.detail.empty()) row.tooltip += report.detail + "\r\n";
                 row.tooltip += rateTooltip(rate, totals, windowMillis);
+                return row;
+            };
+            struct Group {
+                std::string name;
+                std::vector<const Candidate*> members;
+            };
+            std::vector<Group> groups;
+            for (const auto& candidate : models) {
+                std::string name = modelName(*candidate.target, input.targets);
+                auto found = std::find_if(groups.begin(), groups.end(), [&](const Group& g) { return g.name == name; });
+                if (found == groups.end()) {
+                    groups.push_back(Group{std::move(name), {}});
+                    found = std::prev(groups.end());
+                }
+                found->members.push_back(&candidate);
+            }
+            for (const auto& group : groups) {
+                std::vector<MonitorRow> machines;
+                for (const Candidate* member : group.members) machines.push_back(machineRow(*member));
+                const std::size_t count = group.members.size();
+
+                MonitorRow row;
+                row.kind = RowKind::ModelGroup;
+                row.group = group.name;
+                row.expanded = options.expandAll || options.expandedModels.contains(group.name);
+                row.label = std::string(row.expanded ? "\u25BE " : "\u25B8 ") + group.name;
+                if (count > 1) row.label += " \u00D7" + std::to_string(count);
+
+                std::uint64_t inFlight = 0, queued = 0, capacity = 0;
+                std::size_t ready = 0, recovering = 0, unavailable = 0;
+                bool moving = false;
+                bool busy = false;
+                std::optional<Rate> speed;
+                for (const Candidate* member : group.members) {
+                    inFlight += member->target->inFlight;
+                    queued += member->target->queued;
+                    capacity += member->target->maxConcurrency;
+                    busy = busy || member->target->busy();
+                    moving = moving || member->moving;
+                    if (member->rate) {
+                        Rate sum = speed.value_or(Rate{});
+                        sum.inputPerSecond += member->rate->inputPerSecond;
+                        sum.outputPerSecond += member->rate->outputPerSecond;
+                        sum.requestsPerSecond += member->rate->requestsPerSecond;
+                        sum.spanMillis = std::max(sum.spanMillis, member->rate->spanMillis);
+                        speed = sum;
+                    }
+                    switch (member->status.availability) {
+                    case Availability::Ready: ++ready; break;
+                    case Availability::Recovering: ++recovering; break;
+                    case Availability::Unavailable: ++unavailable; break;
+                    case Availability::Unknown: break;
+                    }
+                }
+                const std::size_t degraded = recovering + unavailable;
+                // A model some of whose machines are down is drawn as
+                // recovering, not ready: it serves, at reduced capacity.
+                row.availability = degraded == 0 ? (ready > 0 ? Availability::Ready : Availability::Unknown)
+                                 : ready > 0 || recovering > 0 ? Availability::Recovering
+                                                               : Availability::Unavailable;
+
+                std::vector<std::string> parts;
+                if (occupancyKnown) {
+                    std::string figures = std::to_string(inFlight);
+                    if (capacity > 0) figures += "/" + std::to_string(capacity);
+                    if (queued > 0) figures += " +" + std::to_string(queued) + " queued";
+                    parts.push_back(std::move(figures));
+                }
+                if (moving) {
+                    if (auto caption = rateCaption(speed); !caption.empty()) parts.push_back(std::move(caption));
+                }
+                if (count == 1) {
+                    // One machine: its own word, by the machine row's rule.
+                    const TargetStatus& report = group.members.front()->status;
+                    if (!report.word.empty() && (report.availability != Availability::Ready || (!busy && !moving))) {
+                        parts.push_back(report.word);
+                    }
+                } else if (degraded > 0 && ready > 0) {
+                    parts.push_back(std::to_string(degraded) + " of " + std::to_string(count) + " not available");
+                } else if (degraded > 0) {
+                    parts.push_back("not available");
+                } else if (ready == count && !busy && !moving) {
+                    parts.push_back("ready");
+                }
+                for (std::size_t index = 0; index < parts.size(); ++index) {
+                    if (index > 0) row.caption += " · ";
+                    row.caption += parts[index];
+                }
+                if (capacity > 0) row.fraction = std::clamp(static_cast<double>(inFlight) / static_cast<double>(capacity), 0.0, 1.0);
+                row.active = busy;
+
+                row.tooltip = group.name + " on " + std::to_string(count) + (count == 1 ? " machine" : " machines") + "\r\n";
+                for (const auto& machine : machines) {
+                    row.tooltip += machine.label;
+                    if (!machine.caption.empty()) row.tooltip += ": " + machine.caption;
+                    row.tooltip += "\r\n";
+                }
+                row.tooltip += row.expanded ? "Click to hide the machines." : "Click to show each machine.";
                 rows.push_back(std::move(row));
+                if (rows.back().expanded) {
+                    for (auto& machine : machines) rows.push_back(std::move(machine));
+                }
             }
         }
     }
@@ -647,7 +761,7 @@ std::vector<MonitorRow> buildMonitorRows(const MonitorInput& input, const Monito
             const auto rated = ratedRows(counters, tracker, input.now);
             if (rated.empty()) return;
             anything = true;
-            rows.push_back({RowKind::Heading, heading, "", std::nullopt, false, Availability::Unknown, ""});
+            rows.push_back({RowKind::Heading, heading, "", std::nullopt, false, Availability::Unknown, "", "", false});
             // The unit the section ranks in: tokens where any row has tokens
             // moving, completed requests where none does. A rerank-only
             // deployment moves no token counter at all, and a section that
