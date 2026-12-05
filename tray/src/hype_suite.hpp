@@ -42,6 +42,7 @@ inline constexpr std::uint32_t accent = 0x338ced;
 inline constexpr std::uint32_t chartArea = 0x243c59;
 inline constexpr std::uint32_t warnBackground = 0x763a0e;
 inline constexpr std::uint32_t warnText = 0xffc460;
+inline constexpr std::uint32_t errorBackground = 0x601e1e;
 inline constexpr std::uint32_t errorText = 0xff8a80;
 } // namespace color
 
@@ -135,16 +136,17 @@ struct Monitor {
     bool primary{false};
 };
 
-// A frame saved in logical pixels: physical divided by the scale of the monitor it was on.
+// A frame saved in logical pixels: physical divided by the scale of the monitor it was on. Kept fractional, so a
+// frame at 150% comes back on the same physical pixel instead of drifting one per save.
 struct SavedFrame {
-    int left{0};
-    int top{0};
-    int width{0};
-    int height{0};
+    double left{0};
+    double top{0};
+    double width{0};
+    double height{0};
     std::wstring device;
 };
 
-// "left,top,width,height,device", and back. Malformed text gives nothing.
+// "left,top,width,height,device" with up to 3 decimals, and back. Malformed text gives nothing.
 [[nodiscard]] std::wstring formatFrame(const SavedFrame& frame);
 [[nodiscard]] std::optional<SavedFrame> parseFrame(std::wstring_view text);
 
@@ -217,7 +219,8 @@ void applyOpacity(HWND window);
 // The 1 px line border, scaled, inside a client rect.
 void drawBorder(HDC dc, const RECT& client, double scale);
 
-// The resize edges under a client point: kResizeEdgePx logical on every side and corner.
+// The resize edges under a client point: kResizeEdgePx logical on every side and corner. A window whose
+// HypeSuite.Kind is content has no top or bottom edge, since its height follows its content.
 [[nodiscard]] Edges edgesAt(HWND window, POINT client);
 // The sizing cursor for edges, or nullptr for none.
 [[nodiscard]] LPCWSTR cursorFor(Edges edges);

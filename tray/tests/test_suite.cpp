@@ -186,13 +186,26 @@ void unitTests() {
               "a legacy X/Y with no width, on a monitor left of the primary, keeps its place");
         StoredPlacement narrow = noWidth;
         narrow.legacyWidth = 20;
-        check(startupFrame(narrow, screens).width() == kMonitorMinWidth, "a legacy width under the minimum is raised to it");
+        check(startupFrame(narrow, screens).width() == hypesuite::roundAway(kMonitorMinWidth * 1.25),
+              "a legacy width under the minimum is raised to it at its monitor's scale");
         StoredPlacement lost;
         lost.legacyX = 40000;
         lost.legacyY = 400;
         const Rect back = startupFrame(lost, screens);
         check(hypesuite::centerOnAnyMonitor(back, screens) && back.left >= 0 && back.right <= 1920,
               "a legacy position on a monitor that is gone comes back to the primary work area, got " + show(back));
+        // A collapsed saved frame (a bad Place once saved one) opens at the
+        // minimum on its monitor's scale, not as a 1 px window.
+        StoredPlacement collapsed;
+        collapsed.frame = L"-1800,420,1,1,\\\\.\\DISPLAY3";
+        const Rect opened = startupFrame(collapsed, screens);
+        check(opened.width() >= hypesuite::roundAway(kMonitorMinWidth * 1.25) && opened.height() >= hypesuite::roundAway(kMonitorMinHeight * 1.25),
+              "a collapsed saved frame opens at the minimum, got " + show(opened));
+        check(atLeastMinimum(Rect{100, -50, 100, -50}, 1.5) == Rect{100, -50, 310, 10},
+              "a zero-size Place is raised to the minimum at its scale, top-left kept");
+        check(atLeastMinimum(Rect{0, 0, 400, 525}, 1.25) == Rect{0, 0, 400, 525}, "a frame above the minimum is left alone");
+        check(scaleFor(Rect{-1000, 100, -900, 200}, screens) == 1.25 && scaleFor(Rect{9000, 0, 9100, 10}, screens) == 1.0,
+              "the scale is the centre's monitor's, else the primary's");
         StoredPlacement onlyX;
         onlyX.legacyX = 3000;
         check(startupFrame(onlyX, screens) == Rect{kMonitorDefaultX, kMonitorDefaultY, kMonitorDefaultX + kMonitorDefaultWidth,

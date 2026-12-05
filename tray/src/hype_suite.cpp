@@ -1,6 +1,7 @@
 #include "hype_suite.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <memory>
@@ -292,21 +293,41 @@ Rect dragFrame(Rect start, Edges edges, int dx, int dy, const Sizing& sizing, st
     return snapped;
 }
 
+namespace {
+
+// Fixed 3 decimals without trailing zeros, whatever the C locale says a decimal point is.
+std::wstring decimal(double value) {
+    char buffer[64]{};
+    const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 3);
+    if (error != std::errc{}) return L"0";
+    std::string text(buffer, end);
+    if (text.find('.') != std::string::npos) {
+        while (text.back() == '0') text.pop_back();
+        if (text.back() == '.') text.pop_back();
+    }
+    if (text == "-0") text = "0";
+    return std::wstring(text.begin(), text.end());
+}
+
+} // namespace
+
 std::wstring formatFrame(const SavedFrame& frame) {
-    return std::to_wstring(frame.left) + L"," + std::to_wstring(frame.top) + L"," + std::to_wstring(frame.width) + L"," +
-           std::to_wstring(frame.height) + L"," + frame.device;
+    return decimal(frame.left) + L"," + decimal(frame.top) + L"," + decimal(frame.width) + L"," + decimal(frame.height) + L"," +
+           frame.device;
 }
 
 std::optional<SavedFrame> parseFrame(std::wstring_view text) {
-    int numbers[4]{};
-    for (int& number : numbers) {
+    double numbers[4]{};
+    for (double& number : numbers) {
         const auto comma = text.find(L',');
-        if (comma == std::wstring_view::npos || comma == 0 || comma > 7) return std::nullopt;
-        const std::wstring part(text.substr(0, comma));
-        wchar_t* end = nullptr;
-        const long value = std::wcstol(part.c_str(), &end, 10);
-        if (end != part.c_str() + part.size()) return std::nullopt;
-        number = static_cast<int>(value);
+        if (comma == std::wstring_view::npos || comma == 0 || comma > 24) return std::nullopt;
+        std::string part;
+        for (const wchar_t ch : text.substr(0, comma)) {
+            if (ch > 0x7f) return std::nullopt;
+            part.push_back(static_cast<char>(ch));
+        }
+        const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), number);
+        if (error != std::errc{} || end != part.data() + part.size() || !std::isfinite(number)) return std::nullopt;
         text.remove_prefix(comma + 1);
     }
     if (numbers[2] <= 0 || numbers[3] <= 0) return std::nullopt;
@@ -332,8 +353,10 @@ SavedFrame saveFrame(Rect frame, std::span<const Monitor> monitors) {
         }
     }
     const double scale = on && on->scale > 0 ? on->scale : 1.0;
-    return SavedFrame{roundAway(frame.left / scale), roundAway(frame.top / scale), std::max(1, roundAway(frame.width() / scale)),
-                      std::max(1, roundAway(frame.height() / scale)), on ? on->device : std::wstring{}};
+    // Three decimals, as saved, so what is restored is exactly what was saved.
+    const auto logical = [&](int value) { return std::round(value / scale * 1000.0) / 1000.0; };
+    return SavedFrame{logical(frame.left), logical(frame.top), logical(std::max(1, frame.width())), logical(std::max(1, frame.height())),
+                      on ? on->device : std::wstring{}};
 }
 
 Rect restoreFrame(const SavedFrame& frame, std::span<const Monitor> monitors) {
@@ -562,7 +585,9 @@ Edges edgesAt(HWND window, POINT client) {
     GetClientRect(window, &rect);
     const int edge = std::max(1, roundAway(kResizeEdgePx * windowScale(window)));
     if (client.x < rect.left || client.y < rect.top || client.x >= rect.right || client.y >= rect.bottom) return {};
-    return Edges{client.x < rect.left + edge, client.y < rect.top + edge, client.x >= rect.right - edge, client.y >= rect.bottom - edge};
+    const bool content = kindFrom(static_cast<int>(readProp(window, kPropKind))) == Kind::Content;
+    return Edges{client.x < rect.left + edge, !content && client.y < rect.top + edge, client.x >= rect.right - edge,
+                 !content && client.y >= rect.bottom - edge};
 }
 
 LPCWSTR cursorFor(Edges edges) {

@@ -16,7 +16,9 @@ namespace hypellm_monitor {
 // what its rows need; its width is the user's), sizes in logical px.
 inline constexpr int kMonitorRank = hypesuite::kAppHypeLlm * 100 + 0;
 inline constexpr int kMonitorMinWidth = 140;
-inline constexpr int kMonitorMinHeight = 0;
+// The content's own floor (a status line), so a frame can never collapse to
+// nothing: a Place or a saved frame under it is raised to it.
+inline constexpr int kMonitorMinHeight = 40;
 inline constexpr int kMonitorDefaultX = 30;
 inline constexpr int kMonitorDefaultY = 30;
 inline constexpr int kMonitorDefaultWidth = 250;
@@ -36,6 +38,15 @@ struct StoredPlacement {
 // The frame to open at, by section 5's startup rule. A saved frame that does
 // not parse falls back to the legacy values, and those to the default.
 [[nodiscard]] hypesuite::Rect startupFrame(const StoredPlacement& stored, std::span<const hypesuite::Monitor> monitors);
+
+// The scale of the monitor holding `frame`'s centre; the primary's, or 1, when
+// none does.
+[[nodiscard]] double scaleFor(hypesuite::Rect frame, std::span<const hypesuite::Monitor> monitors);
+
+// `frame` raised to the monitor's minimum size at `scale`, its top-left kept.
+// A sender's bad rect or a damaged saved frame must not make the window
+// vanish.
+[[nodiscard]] hypesuite::Rect atLeastMinimum(hypesuite::Rect frame, double scale);
 
 // How a content window's height answers a layout pass.
 enum class HeightRule {

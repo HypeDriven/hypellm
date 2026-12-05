@@ -252,7 +252,10 @@ it freely.</li>
 <li><strong>Auto tile.</strong> Right-clicking the monitor opens Refresh now, Open
 admin console and Options, then <strong>Auto tile</strong>, Hide Monitor and Quit. Auto
 tile lays out every visible suite window, from all three apps, on the
-monitor under the cursor. The tray menu has the same item.</li>
+monitor under the cursor. The tray menu has the same item. A placement from
+any app smaller than the monitor's minimum, 140 by 40 logical pixels, is raised to it,
+so a bad rectangle cannot make the window disappear. A saved size is held to the same
+minimum when it is restored.</li>
 <li><strong>Restore.</strong> The window reopens at the size and place it was closed
 at, on the same monitor at that monitor's scale. If that monitor is gone it
 uses the one that holds the window's centre, and failing that it is centred

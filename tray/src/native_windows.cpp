@@ -112,9 +112,7 @@ const COLORREF kTrackActive = hypesuite::colorRef(token::trackActive);
 const COLORREF kTrackIdle = hypesuite::colorRef(token::trackIdle);
 const COLORREF kAuthRowBackground = hypesuite::colorRef(token::warnBackground);
 const COLORREF kAuthRowText = hypesuite::colorRef(token::warnText);
-// The suite has an error text token but no error background; this one is the
-// monitor's own, kept until the contract names one.
-constexpr COLORREF kDownRowBackground = RGB(96, 30, 30);
+const COLORREF kDownRowBackground = hypesuite::colorRef(token::errorBackground);
 const COLORREF kDownRowText = hypesuite::colorRef(token::errorText);
 // A series of data, so the accent.
 const COLORREF kThroughputFill = hypesuite::colorRef(token::accent);
@@ -861,9 +859,8 @@ POINT App::toLogical(POINT client) const {
 // height is its rows', so a press there moves the window rather than offering
 // a resize that could not happen.
 hypesuite::Edges App::resizeEdgesAt(POINT client) const {
+    // The module gives a content window (kind 3) no top or bottom edge.
     hypesuite::Edges edges = hypesuite::edgesAt(floatingWindow_, client);
-    edges.top = false;
-    edges.bottom = false;
     return edges;
 }
 
@@ -1329,6 +1326,13 @@ void App::onPlace(LPARAM lParam) {
     drag_.end();
     placing_ = true;
     hypesuite::applyPlace(floatingWindow_, lParam);
+    // A sender's rect under the minimum is raised to it, top-left kept, so a
+    // bad Place cannot make the window vanish.
+    const hypesuite::Rect placed = hypesuite::visibleFrame(floatingWindow_);
+    if (const hypesuite::Rect held = atLeastMinimum(placed, hypesuite::windowScale(floatingWindow_)); held != placed) {
+        const hypesuite::Rect window = hypesuite::windowRectForFrame(floatingWindow_, held);
+        SetWindowPos(floatingWindow_, nullptr, window.left, window.top, window.width(), window.height(), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     placing_ = false;
     destroyMonitorBitmap();
     syncFloatingWindowSize(HeightRule::Keep);
