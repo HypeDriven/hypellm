@@ -584,6 +584,12 @@ management listeners differ, so both are given.</p>
 <td><code>job_exchange::MIN_POLL_MS</code>, <code>MAX_POLL_FAILURES</code></td>
 </tr>
 <tr>
+<td>Markers of accepted artifact jobs</td>
+<td>one per artifact job a shim has accepted and not yet seen end, so at most <code>job_workers</code>; at startup at most 256 read, each at most 4 KiB, anything else removed</td>
+<td>—</td>
+<td><code>job_resume::MAX_MARKERS</code>, <code>MAX_MARKER_BYTES</code></td>
+</tr>
+<tr>
 <td>Job result spool</td>
 <td><code>settings max_job_result_bytes</code>, default 8 MiB, in memory</td>
 <td>—</td>
@@ -780,7 +786,7 @@ enabled, because a stopped container there is a cold target, not a dead one
 <code>hypellm_target_probes_total{target,outcome}</code>, with <code>outcome</code> one of <code>ok</code> and
 <code>failed</code>, and logs only the edges <code>target.probe_unreachable</code> and
 <code>target.probe_reachable</code>.</p>
-<p>Artifact jobs (orchestration §11.3–§11.5) add three modules. <code>protocol::job</code>
+<p>Artifact jobs (orchestration §11.3–§11.5) add four modules. <code>protocol::job</code>
 parses a <code>/v1/jobs</code> body naming a <code>verb</code> into the request it is routed by —
 <code>Operation::Job</code>, the prompt as its one message — and the <code>ArtifactSpec</code> the shim is
 sent. <code>job_exchange::run</code> is called by the pipeline in place of
@@ -790,6 +796,12 @@ asked, and fetch every part into the <code>spool::Spool</code> — all or nothin
 held to its declared type and length, hashed as written, and deleted if anything
 fails. The spool lives under <code>&lt;state_dir&gt;/jobs/</code>, is bounded per part and in
 total, is emptied at startup, and loses a job's parts when the job's record expires.
+<code>job_resume</code> records a job once its shim accepts it, as a marker under
+<code>&lt;state_dir&gt;/jobs-running/</code> holding identifiers only, and removes it when the run
+ends. At startup <code>jobs::resume_running</code> puts each marked job back as <code>running</code>
+under its identifier, before the first worker starts. A worker takes the target's slot
+again and follows the shim's job with <code>job_exchange::resume</code>, which polls and fetches
+and never submits.
 <code>testing::SimulatedShim</code> is a scripted shim for the integration suite
 (<code>tests/artifact_jobs.rs</code>).</p>
 <p><code>server::ListenerMetrics</code> is optional and per-plane. A <code>Server</code> without one is

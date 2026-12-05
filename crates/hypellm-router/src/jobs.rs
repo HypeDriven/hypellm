@@ -68,24 +68,28 @@
 //!
 //! # What a restart does
 //!
-//! Jobs live in this process. A router that restarts has no worker running the
-//! work and no result to serve, so its job table starts empty and a job
-//! identifier from before the restart is `not_found`. That is the honest
-//! answer: the alternative — a durable record that says `running` with nothing
-//! running — is worse, because a client would wait on it.
+//! Jobs live in this process, with one exception. An artifact job a shim has
+//! accepted is running on the shim whatever happens to the router, so it is
+//! recorded until it ends ([`crate::job_resume`]), and a restarted router puts
+//! it back under its identifier and follows it ([`resume_running`]): a record
+//! that says `running` is honest when something is, and the shim is asked.
+//! Everything else — a chat job, a job still queued, a finished result — is
+//! gone, and its identifier is `not_found`. A durable record of those would
+//! say `running` or `queued` with nothing behind it, and a client would wait
+//! on it.
 
 use crate::dispatch::{AccumulatingSink, EventSink, SinkClosed};
 use crate::pipeline;
 use crate::state::RouterState;
 use hypellm_core::admission::PriorityClass;
-use hypellm_core::canonical::{CanonicalRequest, ClientProtocol};
+use hypellm_core::canonical::{CanonicalRequest, ClientProtocol, Operation};
 use hypellm_core::decision::{AttemptOutcome, ExclusionReason};
 use hypellm_core::error::{ErrorCode, RouterError};
 use hypellm_core::event::CanonicalEvent;
-use hypellm_core::ids::{AliasId, GroupId, KeyId, PrincipalId, TenantId};
+use hypellm_core::ids::{AliasId, GroupId, KeyId, PrincipalId, TargetId, TenantId};
 use hypellm_core::rbac::PermissionSet;
 use hypellm_core::target::Capability;
-use hypellm_core::time::Clock;
+use hypellm_core::time::{Clock, Deadline};
 use hypellm_crypto::{hex, random};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -305,6 +309,20 @@ struct Work {
     /// What a shim is asked to make, for an artifact job (orchestration
     /// §11.5); `None` for a chat job.
     artifact: Option<crate::protocol::job::ArtifactSpec>,
+    /// When it was submitted, in wall milliseconds.
+    created_wall_ms: u64,
+    /// The shim job it follows, for a job a shim accepted before this router
+    /// restarted ([`resume_running`]); `None` for one it submits itself.
+    resume: Option<Resume>,
+}
+
+/// A job found running on its shim after a restart.
+#[derive(Debug)]
+struct Resume {
+    /// The target whose shim holds it.
+    target: TargetId,
+    /// The shim's identifier for it.
+    shim_job: hypellm_adapters::job::ProviderJobId,
 }
 
 /// One queued job, and what changes while it waits.
@@ -512,6 +530,9 @@ pub struct JobStore {
     ticked: Mutex<std::time::Instant>,
     /// Where artifact jobs' parts go. `None` refuses artifact jobs.
     spool: Option<crate::spool::Spool>,
+    /// Where an accepted artifact job is recorded, so a restart can find it.
+    /// `None` records nothing.
+    markers: Option<crate::job_resume::Markers>,
     /// How long between an artifact job's status polls, in milliseconds.
     poll_ms: u64,
 }
@@ -531,6 +552,7 @@ impl JobStore {
             generation: AtomicU64::new(1),
             ticked: Mutex::new(std::time::Instant::now()),
             spool: None,
+            markers: None,
             poll_ms: DEFAULT_POLL_MS,
         }
     }
@@ -542,6 +564,90 @@ impl JobStore {
         self.spool = Some(spool);
         self.poll_ms = poll_ms;
         self
+    }
+
+    /// This store, recording each artifact job a shim accepts in `markers`
+    /// until it ends, so a restarted router can follow it
+    /// ([`resume_running`]).
+    #[must_use]
+    pub fn with_markers(mut self, markers: crate::job_resume::Markers) -> Self {
+        self.markers = Some(markers);
+        self
+    }
+
+    /// Put back a job a shim accepted before this router restarted: the same
+    /// identifier, `running`, owned by the same tenant, and queued for a
+    /// worker to follow its shim job rather than submit anything.
+    ///
+    /// Not refused for capacity: a marker is a job already accepted, and
+    /// there are at most as many as there were workers to run them.
+    fn resume(&self, marker: crate::job_resume::Marker, request: CanonicalRequest, now_ms: u64) -> bool {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut jobs = self.lock_jobs();
+            if jobs.contains_key(&marker.job) {
+                return false;
+            }
+            jobs.insert(
+                marker.job.clone(),
+                Job {
+                    view: JobView {
+                        id: marker.job.clone(),
+                        state: JobState::Running,
+                        progress_permille: 0,
+                        eta_ms: 0,
+                        error_code: None,
+                        error_message: None,
+                        created_ms: marker.created_wall_ms,
+                        updated_ms: marker.created_wall_ms,
+                        result_bytes: 0,
+                        class: marker.class,
+                        waiting_for: None,
+                        parts: Vec::new(),
+                        model: marker.alias.as_str().to_owned(),
+                    },
+                    tenant: marker.tenant.clone(),
+                    principal: marker.principal.clone(),
+                    result: None,
+                    parts: Vec::new(),
+                    spooled_bytes: 0,
+                    expires_ms: None,
+                    cancelled: Arc::clone(&cancelled),
+                    revision: self.revisions.fetch_add(1, Ordering::SeqCst),
+                },
+            );
+        }
+        self.lock_queue().push_back(Entry {
+            work: Arc::new(Work {
+                id: marker.job,
+                request,
+                groups: Vec::new(),
+                permissions: PermissionSet::empty(),
+                key_id: None,
+                cancelled,
+                seq: self.sequence.fetch_add(1, Ordering::SeqCst),
+                submitted_ms: now_ms,
+                priority: marker.class,
+                principal_round: 0,
+                tenant_round: 0,
+                artifact: None,
+                created_wall_ms: marker.created_wall_ms,
+                resume: Some(Resume {
+                    target: marker.target,
+                    shim_job: marker.shim_job,
+                }),
+            }),
+            attempts: 0,
+            retries: 0,
+            not_before_ms: 0,
+            recovery_until_ms: None,
+            trying: false,
+            started: false,
+            blocked_in: None,
+            parked: None,
+        });
+        self.work.notify_one();
+        true
     }
 
     /// Whether this store can run artifact jobs.
@@ -682,6 +788,8 @@ impl JobStore {
                     principal_round,
                     tenant_round,
                     artifact: terms.artifact,
+                    created_wall_ms: now_wall_ms,
+                    resume: None,
                 }),
                 attempts: 0,
                 retries: 0,
@@ -1393,6 +1501,15 @@ pub fn worker_loop(state: &Arc<RouterState>) {
                 state
                     .admission
                     .drop_machine_claims(&work.request.request_id.to_string());
+                // A resumed job cancelled or out of patience before a worker
+                // reached it is over. One discarded because the router is
+                // stopping again is not: its marker is for the next start.
+                if work.resume.is_some()
+                    && !jobs.is_stopping()
+                    && let Some(markers) = &jobs.markers
+                {
+                    markers.remove(&work.id);
+                }
                 if expired {
                     count_expired(state, work.priority);
                     jobs.finish(
@@ -1419,6 +1536,10 @@ pub fn worker_loop(state: &Arc<RouterState>) {
 
 /// One pass of one job, and what follows from it.
 fn run_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, generation: u64, parked: bool) {
+    if let Some(resume) = &work.resume {
+        resume_pass(state, jobs, work, resume, generation);
+        return;
+    }
     let clock = state.clock.as_ref();
     let mut sink = JobSink {
         inner: AccumulatingSink::default(),
@@ -1433,12 +1554,17 @@ fn run_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, generation: 
     let artifact = match (&work.artifact, &jobs.spool) {
         (Some(spec), Some(spool)) => Some(crate::job_exchange::ArtifactRun {
             job: &work.id,
-            spec,
+            spec: Some(spec),
             spool,
             cancelled: &work.cancelled,
             progress: &progress,
             poll_ms: jobs.poll_ms,
             output: std::sync::Mutex::new(crate::job_exchange::RunOutput::default()),
+            durable: jobs.markers.as_ref().map(|markers| crate::job_exchange::Durable {
+                markers,
+                class: work.priority,
+                created_wall_ms: work.created_wall_ms,
+            }),
         }),
         _ => None,
     };
@@ -1661,6 +1787,248 @@ fn run_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, generation: 
                 now,
             ),
         },
+    }
+}
+
+/// Follow a job a shim accepted before this router restarted, to its end.
+///
+/// The pass the job would have made, less everything that came before the
+/// shim accepted it: it was routed, admitted and submitted before the
+/// restart, so what is left is to hold the target's slot — so nothing else is
+/// sent to a shim that is busy with it — poll, fetch, and finish. Nothing is
+/// submitted, and a run that fails is the job's answer rather than a reason
+/// to run it again: the caller may submit it afresh.
+fn resume_pass(state: &RouterState, jobs: &JobStore, work: &Arc<Work>, resume: &Resume, generation: u64) {
+    let clock = state.clock.as_ref();
+    let config = state.config();
+    let fail = |code: &str, detail: &str| {
+        let _ = jobs.leave(&work.id);
+        if let Some(markers) = &jobs.markers {
+            markers.remove(&work.id);
+        }
+        jobs.finish(
+            &work.id,
+            JobState::Failed,
+            None,
+            Some((code.to_owned(), detail.to_owned())),
+            clock.wall_millis(),
+            clock.now_millis(),
+        );
+        log_resumed(state, work, resume, code);
+    };
+    let found = config.snapshot.targets.get(&resume.target).and_then(|target| {
+        config
+            .snapshot
+            .providers
+            .get(&target.provider_id)
+            .filter(|p| p.family == hypellm_core::target::ProviderFamily::Job)
+            .map(|provider| (target, provider))
+    });
+    let (Some((target, provider)), Some(spool)) = (found, &jobs.spool) else {
+        fail(
+            ErrorCode::NoEligibleTarget.as_str(),
+            "the job's target is no longer configured; submit it again",
+        );
+        return;
+    };
+
+    // The slot the job held before the restart: the target's in-flight
+    // count, which routing reads as its concurrency, and the admission scopes
+    // a pass reserves. Taken as the original pass took them, and given back
+    // exactly once below whatever the run does.
+    let wait_for_slot = || {
+        let backoff = requeue_backoff_ms(0);
+        if jobs
+            .put_back(work, Wait::Slot, generation, None, backoff, clock.wall_millis(), clock.now_millis())
+            .is_err()
+        {
+            let _ = jobs.leave(&work.id);
+        }
+    };
+    if !hypellm_core::LiveState::has_capacity(state.health.as_ref(), &resume.target) {
+        wait_for_slot();
+        return;
+    }
+    let reservation = match state.admission.reserve_for(
+        &work.request.tenant,
+        &work.request.principal,
+        Some((&work.request.requested_model, Operation::Job)),
+        &resume.target,
+        0,
+    ) {
+        Ok(reservation) => reservation,
+        Err(_) => {
+            // A quota, or another job of the previous process resumed ahead
+            // of it: wait for the slot as any job does.
+            wait_for_slot();
+            return;
+        }
+    };
+    let health = state.health.entry(&resume.target, Operation::Job);
+    health.enter();
+    jobs.started(&work.id, clock.wall_millis());
+    let progress = |permille: u32, eta_ms: u64| {
+        jobs.progress(&work.id, permille, eta_ms, clock.wall_millis());
+    };
+    let run = crate::job_exchange::ArtifactRun {
+        job: &work.id,
+        spec: None,
+        spool,
+        cancelled: &work.cancelled,
+        progress: &progress,
+        poll_ms: jobs.poll_ms,
+        output: std::sync::Mutex::new(crate::job_exchange::RunOutput::default()),
+        durable: jobs.markers.as_ref().map(|markers| crate::job_exchange::Durable {
+            markers,
+            class: work.priority,
+            created_wall_ms: work.created_wall_ms,
+        }),
+    };
+    let result = crate::job_exchange::resume(
+        state,
+        &work.request.tenant,
+        provider,
+        target,
+        &run,
+        &resume.shim_job,
+        work.request.limits.deadline,
+    );
+    health.exit();
+    reservation.release_unused();
+    let _ = jobs.leave(&work.id);
+    let output = run.output.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (now_wall, now) = (clock.wall_millis(), clock.now_millis());
+    match result {
+        Ok(_) => {
+            jobs.served_by(&work.id, &target.native_model);
+            jobs.finish_parts(&work.id, output.parts, output.spooled_bytes, now_wall, now);
+            log_resumed(state, work, resume, "ok");
+        }
+        Err(failure) if failure.client_cancelled || work.cancelled.load(Ordering::SeqCst) => {
+            jobs.finish(
+                &work.id,
+                JobState::Cancelled,
+                None,
+                Some(("cancelled".to_owned(), "the job was cancelled by its caller".to_owned())),
+                now_wall,
+                now,
+            );
+            log_resumed(state, work, resume, "cancelled");
+        }
+        // The shim does not know the job: it restarted too, and the work is
+        // gone. Named as that rather than as the caller's invalid request.
+        Err(_) if output.unknown_job => {
+            jobs.finish(
+                &work.id,
+                JobState::Failed,
+                None,
+                Some((
+                    "lost_on_restart".to_owned(),
+                    "the job service no longer has this job; submit it again".to_owned(),
+                )),
+                now_wall,
+                now,
+            );
+            log_resumed(state, work, resume, "lost_on_restart");
+        }
+        Err(failure) => {
+            jobs.finish(
+                &work.id,
+                JobState::Failed,
+                None,
+                Some((failure.error.code.as_str().to_owned(), failure.error.detail.as_str().to_owned())),
+                now_wall,
+                now,
+            );
+            log_resumed(state, work, resume, failure.error.code.as_str());
+        }
+    }
+}
+
+fn log_resumed(state: &RouterState, work: &Work, resume: &Resume, code: &str) {
+    state.telemetry.log(
+        &hypellm_telemetry::Event::info("job.resume_ended")
+            .str_field(hypellm_telemetry::Field::RequestId, &work.request.request_id.to_string())
+            .str_field(hypellm_telemetry::Field::Alias, work.request.requested_model.as_str())
+            .str_field(hypellm_telemetry::Field::Target, resume.target.as_str())
+            .str_field(hypellm_telemetry::Field::Code, code),
+    );
+}
+
+/// Put back every artifact job a shim accepted before this router restarted,
+/// under its own identifier, for the workers to follow ([`crate::job_resume`]).
+/// Called once at startup, before the workers start; returns how many.
+///
+/// A job whose patience ran out while the router was down is not put back:
+/// it would only fail on its first pass. Its shim job finishes or is swept
+/// on the shim's side.
+pub fn resume_running(state: &RouterState) -> usize {
+    let Some(jobs) = state.jobs() else {
+        return 0;
+    };
+    let Some(markers) = &jobs.markers else {
+        return 0;
+    };
+    let clock = state.clock.as_ref();
+    let mut resumed = 0_usize;
+    for marker in markers.load() {
+        let now_wall = clock.wall_millis();
+        let Some(remaining) = marker.deadline_wall_ms.checked_sub(now_wall).filter(|r| *r > 0) else {
+            markers.remove(&marker.job);
+            state.telemetry.log(
+                &hypellm_telemetry::Event::warn("job.resume_dropped")
+                    .str_field(hypellm_telemetry::Field::Target, marker.target.as_str())
+                    .str_field(
+                        hypellm_telemetry::Field::Detail,
+                        "the job's patience ran out while the router was down",
+                    ),
+            );
+            continue;
+        };
+        let request = resumed_request(&marker, Deadline::after(clock, Duration::from_millis(remaining)));
+        let job = marker.job.clone();
+        if jobs.resume(marker, request, clock.now_millis()) {
+            resumed = resumed.saturating_add(1);
+        } else {
+            markers.remove(&job);
+        }
+    }
+    if resumed > 0 {
+        state.telemetry.log(
+            &hypellm_telemetry::Event::info("job.resumed")
+                .int_field(hypellm_telemetry::Field::Count, u64::try_from(resumed).unwrap_or(u64::MAX)),
+        );
+    }
+    resumed
+}
+
+/// The request a resumed job is queued as. It carries what the queue, the
+/// job's views and its slot read — who, which alias, until when — and no
+/// prompt: the shim was given that before the restart.
+fn resumed_request(marker: &crate::job_resume::Marker, deadline: Deadline) -> CanonicalRequest {
+    CanonicalRequest {
+        request_id: marker.request_id,
+        tenant: marker.tenant.clone(),
+        principal: marker.principal.clone(),
+        protocol: ClientProtocol::Native,
+        operation: Operation::Job,
+        requested_model: marker.alias.clone(),
+        messages: Vec::new(),
+        inputs: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        response_format: None,
+        sampling: hypellm_core::canonical::Sampling::default(),
+        reasoning_effort: hypellm_core::canonical::ReasoningEffort::Unset,
+        limits: hypellm_core::canonical::RequestLimits {
+            max_output_tokens: None,
+            deadline,
+            max_cost_class: None,
+            min_quality_class: None,
+            residency: None,
+        },
+        stream: hypellm_core::canonical::StreamOptions::default(),
+        hints: hypellm_core::canonical::RoutingHints::default(),
     }
 }
 

@@ -186,8 +186,8 @@
 </tr>
 <tr>
 <td>Long-running generative work</td>
-<td><code>/v1/jobs</code> exists and is <strong>off by default</strong>. Jobs live in the router's memory, so a restart loses them and their results.</td>
-<td>Enable it with <code>settings job_workers=N</code>. Treat a job identifier as valid only for this router's lifetime; a client that must survive a restart should resubmit rather than poll.</td>
+<td><code>/v1/jobs</code> exists and is <strong>off by default</strong>. A restart loses chat jobs, queued jobs and finished results; only an artifact job its shim had accepted is followed again under its identifier.</td>
+<td>Enable it with <code>settings job_workers=N</code>. A client that gets <code>job_not_found</code> or <code>lost_on_restart</code> after a restart should resubmit.</td>
 </tr>
 <tr>
 <td>Predictive pre-warm</td>
@@ -377,7 +377,7 @@
 <h2 id="machine-memory-counts-only-routed-work">Machine memory counts only routed work</h2>
 <p><strong>Specification:</strong> <a href="router-specification.html#124-machine-memory">§12.4</a>. <strong>Implementation:</strong> <code>crates/hypellm-core/src/machine.rs</code>.</p>
 <p>A machine's memory is a declared figure, and what holds it is what the router admitted. Nothing measures the machine: a client that calls a service's own port directly, a service that keeps its models loaded between jobs, or a resident model that grows past what its machine record leaves out are all invisible, and the router can admit work the machine cannot hold. The figures are conservative estimates an operator keeps true, the way a fleet <code>deployment memory_bytes</code> is. A restart forgets every claim; waiting jobs make new ones on their next pass, in whatever order they come back.</p>
-<h2 id="jobs-are-in-memory-and-a-restart-loses-them">Jobs are in memory, and a restart loses them</h2>
+<h2 id="a-restart-loses-queued-jobs">A restart loses every job but an accepted artifact job</h2>
 <p><strong>Specification:</strong> <a href="orchestration.html">orchestration.html</a> §11. <strong>Implementation:</strong> <code>crates/hypellm-router/src/jobs.rs</code> and the <code>/v1/jobs</code> routes.</p>
 <p><code>POST /v1/jobs</code> accepts a chat-shaped body — or, naming a <code>verb</code>, an artifact job for a job shim (see <a href="#artifact-jobs-what-the-shims-do-not-do">below</a>) — returns <code>202</code> with a job identifier, and releases the connection. <code>GET /v1/jobs/{id}</code> reports state, <code>GET /v1/jobs/{id}/events</code> streams state changes as SSE, <code>GET /v1/jobs/{id}/result</code> returns the completed response, and <code>DELETE /v1/jobs/{id}</code> cancels. <code>GET /v1/jobs</code> lists the caller's tenant's jobs.</p>
 <p>It is <strong>off unless <code>settings job_workers</code> is greater than zero</strong>, and answers <code>404</code> otherwise: a job endpoint that accepted work with no worker to run it would report <code>queued</code> forever.</p>
@@ -438,7 +438,8 @@
 </tr>
 </tbody>
 </table></div>
-<p><strong>The limitation that matters: jobs are process state.</strong> There is no durable job record and no disk spool. A router that restarts has an empty job table, and an identifier from before the restart is <code>job_not_found</code>. That is deliberate — a durable record saying <code>running</code> with no worker running it is worse, because a client waits on it — but it means a job identifier is valid only for one router lifetime. A client that must survive a restart resubmits.</p>
+<p><strong>The limitation that matters: most of a job is process state.</strong> One thing survives a restart: an artifact job its shim had accepted. The router writes a marker under <code>&lt;state_dir&gt;/jobs-running/</code> when the shim accepts the job, holding identifiers only, never the prompt or inputs. At the next start it puts the job back as <code>running</code> under the same identifier. A worker takes the target's slot again and follows the shim's job to its end. Nothing is resubmitted. A shim that no longer knows the job fails it as <code>lost_on_restart</code>, and a job whose patience ran out while the router was down is not put back.</p>
+<p>Everything else is gone after a restart and answers <code>job_not_found</code>: a chat job, a job still queued, a job whose shim had not yet answered its submit, and every finished result, because the spool is emptied at startup. A client that gets <code>job_not_found</code> or <code>lost_on_restart</code> resubmits. A resumed job takes its slot back when the first worker reaches it, which is ahead of anything submitted after the restart but not before the listener opens. A submission in that moment can find the shim busy and back off.</p>
 <p>Two smaller consequences of the same choice:</p>
 <ul>
 <li><strong>A result is not stored beyond its retention window</strong>, and never on disk. §2.2's non-goals say the router is not a blob store, and <code>max_job_result_bytes</code> plus <code>job_retention_ms</code> are what keep <code>/v1/jobs</code> from making it one. A result larger than the spool fails the job naming the bound rather than arriving truncated.</li>
@@ -464,7 +465,7 @@
 <li><strong>Not metered.</strong> An artifact job estimates zero tokens and is not charged to a key's token budget. Accelerator-time cost (orchestration §11.5, phase 11) is not built, so what bounds a caller's artifact work is concurrency, the job caps (<code>quota … jobs</code>), the queue's batch share, and each job's patience.</li>
 <li><strong>A worker per running job.</strong> A job holds no socket between polls, but its worker thread sleeps through the whole generation, so <code>job_workers</code> is how many artifact jobs run at once.</li>
 <li><strong>The spool's bounds are coarse.</strong> Per part and in total, with defaults chosen before any output was measured. There is no per-tenant share of the spool, and free disk is not checked before a fetch.</li>
-<li><strong>A restart loses everything</strong>, parts included: jobs are not durable, and the spool directory is emptied at startup.</li>
+<li><strong>A restart loses finished results</strong>: the spool directory is emptied at startup. A job still running on its shim is followed again; see <a href="#a-restart-loses-queued-jobs">above</a>.</li>
 <li><strong><code>/v1/images/generations</code> does not reach a shim.</strong> Image generation through a shim is an artifact job on <code>/v1/jobs</code>.</li>
 </ul>
 <h2 id="predictive-pre-warm-is-on-the-dullest-signal-that-works">Predictive pre-warm is on the dullest signal that works</h2>
@@ -615,7 +616,7 @@
 <li class="toc-level-2"><a href="#streaming-backpressure">Streaming backpressure</a></li>
 <li class="toc-level-2"><a href="#long-silent-connections">Long silent connections</a></li>
 <li class="toc-level-2"><a href="#the-prefer_target-routing-hint-is-a-tie-break-not-a-destination">The prefer_target routing hint is a tie-break, not a destination</a></li>
-<li class="toc-level-2"><a href="#jobs-are-in-memory-and-a-restart-loses-them">Jobs are in memory, and a restart loses them</a></li>
+<li class="toc-level-2"><a href="#a-restart-loses-queued-jobs">Jobs are in memory, and a restart loses them</a></li>
 <li class="toc-level-2"><a href="#artifact-jobs-what-the-shims-do-not-do">Artifact jobs: what the shims do not do</a></li>
 <li class="toc-level-2"><a href="#predictive-pre-warm-is-on-the-dullest-signal-that-works">Predictive pre-warm is on the dullest signal that works</a></li>
 <li class="toc-level-2"><a href="#management-access-with-an-api-key">Management access with an API key</a></li>

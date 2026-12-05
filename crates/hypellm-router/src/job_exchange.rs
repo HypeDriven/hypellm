@@ -27,6 +27,7 @@
 //! jobs in flight, exactly as it bounds chat jobs.
 
 use crate::dispatch::{AttemptFailure, AttemptPhase, AttemptSummary};
+use crate::job_resume::{Marker, Markers};
 use crate::jobs::JobId;
 use crate::protocol::job::ArtifactSpec;
 use crate::spool::{Spool, SpooledPart};
@@ -36,7 +37,9 @@ use hypellm_adapters::job::{
     ShimStatus,
 };
 use hypellm_adapters::{CredentialHandle, ErrorClassification, SensitiveHeaders};
+use hypellm_core::admission::PriorityClass;
 use hypellm_core::canonical::CanonicalRequest;
+use hypellm_core::ids::TenantId;
 use hypellm_core::error::{ErrorCode, RouterError};
 use hypellm_core::event::{CanonicalUsage, UpstreamErrorClass};
 use hypellm_core::target::{Endpoint, Provider, Target};
@@ -64,8 +67,9 @@ pub const MIN_POLL_MS: u64 = 250;
 pub struct ArtifactRun<'a> {
     /// The router's job.
     pub job: &'a JobId,
-    /// What the shim is asked to do.
-    pub spec: &'a ArtifactSpec,
+    /// What the shim is asked to do. `None` for a job resumed after a
+    /// restart, whose shim was told before it ([`resume`]).
+    pub spec: Option<&'a ArtifactSpec>,
     /// Where parts go.
     pub spool: &'a Spool,
     /// Set by `DELETE /v1/jobs/{id}`.
@@ -77,13 +81,28 @@ pub struct ArtifactRun<'a> {
     pub poll_ms: u64,
     /// What the run produced.
     pub output: Mutex<RunOutput>,
+    /// Where to record the shim's job once it is accepted, so a restarted
+    /// router can follow it rather than submit it again; `None` records
+    /// nothing.
+    pub durable: Option<Durable<'a>>,
+}
+
+/// What a run records once its shim accepts it ([`crate::job_resume`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Durable<'a> {
+    /// The marker directory.
+    pub markers: &'a Markers,
+    /// The job's priority class.
+    pub class: PriorityClass,
+    /// When the job was submitted, in wall milliseconds.
+    pub created_wall_ms: u64,
 }
 
 impl std::fmt::Debug for ArtifactRun<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArtifactRun")
             .field("job", &self.job)
-            .field("verb", &self.spec.verb)
+            .field("verb", &self.spec.map(|s| s.verb))
             .finish_non_exhaustive()
     }
 }
@@ -100,6 +119,9 @@ pub struct RunOutput {
     /// The shim refused or failed for want of capacity — out of memory, model
     /// not loaded, or the spool full — so the job may wait and try again.
     pub waits_for_capacity: bool,
+    /// The shim answered a status poll `404`: it does not know the job. For a
+    /// job resumed after a restart, that is a shim that restarted too.
+    pub unknown_job: bool,
 }
 
 fn failure(phase: AttemptPhase, class: UpstreamErrorClass, code: ErrorCode, detail: &str) -> AttemptFailure {
@@ -142,12 +164,19 @@ pub fn run(
         state,
         provider,
         endpoint,
-        request,
+        tenant: &request.tenant,
     };
 
     // -- Submit ------------------------------------------------------------
-    let inputs: Vec<JobInput<'_>> = run
-        .spec
+    let Some(spec) = run.spec else {
+        return Err(failure(
+            AttemptPhase::BeforeAcceptance,
+            UpstreamErrorClass::InvalidRequest,
+            ErrorCode::InternalFault,
+            "the job has nothing to submit",
+        ));
+    };
+    let inputs: Vec<JobInput<'_>> = spec
         .inputs
         .iter()
         .map(|input| JobInput {
@@ -158,11 +187,11 @@ pub fn run(
         .collect();
     let request_id = request.request_id.to_string();
     let body = JobAdapter::encode_submit(&JobSubmission {
-        verb: run.spec.verb,
-        prompt: &run.spec.prompt,
-        params: run.spec.params,
+        verb: spec.verb,
+        prompt: &spec.prompt,
+        params: spec.params,
         inputs: &inputs,
-        options: run.spec.options.as_ref(),
+        options: spec.options.as_ref(),
         request_id: &request_id,
     })
     .map_err(|f| AttemptFailure {
@@ -180,8 +209,124 @@ pub fn run(
     let first_byte_millis = clock.now_millis().saturating_sub(started);
     let first_byte_micros = clock.now_micros().saturating_sub(started_micros);
 
+    // Accepted: from here the shim is generating, and a router restarted
+    // before it finishes must find this job rather than submit it again.
+    if let Some(durable) = run.durable {
+        let marker = Marker {
+            job: run.job.clone(),
+            tenant: request.tenant.clone(),
+            principal: request.principal.clone(),
+            alias: request.requested_model.clone(),
+            target: target.id.clone(),
+            shim_job: id.clone(),
+            request_id: request.request_id,
+            class: durable.class,
+            created_wall_ms: durable.created_wall_ms,
+            deadline_wall_ms: clock.wall_millis().saturating_add(
+                u64::try_from(deadline.remaining(clock).as_millis()).unwrap_or(u64::MAX),
+            ),
+        };
+        if durable.markers.write(&marker).is_err() {
+            // The job runs regardless; only a restart before it ends loses it,
+            // as every job was lost before markers existed.
+            state.telemetry.log(
+                &hypellm_telemetry::Event::warn("job.marker_unwritten")
+                    .str_field(hypellm_telemetry::Field::Target, target.id.as_str())
+                    .str_field(
+                        hypellm_telemetry::Field::Detail,
+                        "the job runs, but a restart before it ends will not find it",
+                    ),
+            );
+        }
+    }
+    let followed = follow(
+        &shim,
+        run,
+        &id,
+        deadline,
+        Started {
+            millis: started,
+            micros: started_micros,
+            first_byte_millis,
+            first_byte_micros,
+        },
+    );
+    if let Some(durable) = run.durable {
+        durable.markers.remove(run.job);
+    }
+    followed
+}
+
+/// Follow a job a shim accepted before this router restarted, from its next
+/// poll to its spooled parts. Nothing is submitted.
+///
+/// # Errors
+///
+/// An [`AttemptFailure`], after acceptance: the shim no longer knowing the
+/// job, as one that restarted would not, is the job's failure.
+pub fn resume(
+    state: &RouterState,
+    tenant: &TenantId,
+    provider: &Provider,
+    target: &Target,
+    run: &ArtifactRun<'_>,
+    id: &ProviderJobId,
+    deadline: Deadline,
+) -> Result<AttemptSummary, AttemptFailure> {
+    let clock = state.clock.as_ref();
+    let Some(endpoint) = provider.endpoints.get(target.endpoint_index) else {
+        return Err(failure(
+            AttemptPhase::AfterAcceptance,
+            UpstreamErrorClass::Connection,
+            ErrorCode::InternalFault,
+            "the job service has no endpoint",
+        ));
+    };
+    let shim = Shim {
+        state,
+        provider,
+        endpoint,
+        tenant,
+    };
+    let followed = follow(
+        &shim,
+        run,
+        id,
+        deadline,
+        Started {
+            millis: clock.now_millis(),
+            micros: clock.now_micros(),
+            first_byte_millis: 0,
+            first_byte_micros: 0,
+        },
+    );
+    if let Some(durable) = run.durable {
+        durable.markers.remove(run.job);
+    }
+    followed
+}
+
+/// When a run started, and how long its shim took to accept it.
+#[derive(Debug, Clone, Copy)]
+struct Started {
+    millis: u64,
+    micros: u64,
+    first_byte_millis: u64,
+    first_byte_micros: u64,
+}
+
+/// Poll an accepted job to its end and fetch its parts.
+fn follow(
+    shim: &Shim<'_>,
+    run: &ArtifactRun<'_>,
+    id: &ProviderJobId,
+    deadline: Deadline,
+    started: Started,
+) -> Result<AttemptSummary, AttemptFailure> {
+    let clock = shim.state.clock.as_ref();
+
     // -- Poll --------------------------------------------------------------
-    let final_status = poll(&shim, run, &id, deadline)?;
+    let final_status = poll(shim, run, id, deadline)?;
     lock(&run.output).elapsed_ms = final_status.elapsed_ms;
     match final_status.state {
         ShimState::Succeeded => {}
@@ -238,17 +383,17 @@ pub fn run(
     }
 
     // -- Fetch -------------------------------------------------------------
-    fetch_parts(&shim, run, &id, &final_status.parts, deadline)?;
+    fetch_parts(shim, run, id, &final_status.parts, deadline)?;
 
-    let total_millis = clock.now_millis().saturating_sub(started);
+    let total_millis = clock.now_millis().saturating_sub(started.millis);
     Ok(AttemptSummary {
         // Nothing token-denominated describes an artifact; accelerator time is
         // in the run's output for whoever accounts for it.
         usage: CanonicalUsage::estimated(0, 0),
-        first_byte_millis: Some(first_byte_millis),
+        first_byte_millis: Some(started.first_byte_millis),
         total_millis,
-        first_byte_micros: Some(first_byte_micros),
-        total_micros: clock.now_micros().saturating_sub(started_micros),
+        first_byte_micros: Some(started.first_byte_micros),
+        total_micros: clock.now_micros().saturating_sub(started.micros),
         saw_output: false,
         native_model: None,
     })
@@ -313,6 +458,9 @@ fn poll(
                 // says something malformed once is not trusted to have meant
                 // something else.
                 let reply = JobAdapter::decode_status(status, &body).map_err(|c| {
+                    if status == 404 {
+                        lock(&run.output).unknown_job = true;
+                    }
                     AttemptFailure::from_classification(AttemptPhase::AfterAcceptance, &c)
                 })?;
                 (run.progress)(reply.progress_permille, reply.eta_ms);
@@ -482,7 +630,7 @@ struct Shim<'a> {
     state: &'a RouterState,
     provider: &'a Provider,
     endpoint: &'a Endpoint,
-    request: &'a CanonicalRequest,
+    tenant: &'a TenantId,
 }
 
 impl Shim<'_> {
@@ -538,7 +686,7 @@ impl Shim<'_> {
         }
         let wire = builder.finish_with_body(body).map_err(|_| internal())?;
         let credential_class = state.credential_class(
-            &self.request.tenant,
+            self.tenant,
             self.provider.credential_ref.as_ref(),
         );
         let profile = state.egress_profile(&self.provider.id);

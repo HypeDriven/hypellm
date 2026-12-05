@@ -757,9 +757,10 @@ router that does not run jobs answers <code>404</code>.</p>
 </table></div>
 <p>Three things to know before building on it:</p>
 <ul>
-<li><strong>A job identifier is valid for one router lifetime.</strong> Jobs are held in
-memory, so a restart loses them and their results, and the identifier then
-answers <code>job_not_found</code>. Resubmit rather than poll indefinitely.</li>
+<li><strong>A restart loses most jobs.</strong> An artifact job its shim had already accepted
+keeps its identifier and finishes. Anything else, including every finished result,
+answers <code>job_not_found</code> after a restart, and a resumed job whose shim restarted
+too fails as <code>lost_on_restart</code>. Resubmit on either rather than poll indefinitely.</li>
 <li><strong>Results expire.</strong> <code>job_retention_ms</code> (15 minutes by default) is how long a
 finished job stays readable. Collect the result, do not treat the router as
 storage.</li>

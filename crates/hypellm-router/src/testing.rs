@@ -633,7 +633,8 @@ pub fn router_with_config(_upstream: &FakeUpstream, config_text: &str) -> TestRo
                 )
                 .expect("the test spool"),
                 250,
-            ),
+            )
+            .with_markers(crate::job_resume::Markers::open(dir.path()).expect("the test job markers")),
         )),
         anonymous_access: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         config: Arc::new(Activatable::new(config)),

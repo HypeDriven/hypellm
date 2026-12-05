@@ -53,6 +53,7 @@ pub mod conversation;
 pub mod dispatch;
 pub mod fleet;
 pub mod job_exchange;
+pub mod job_resume;
 pub mod jobs;
 pub mod hardening;
 pub mod pipeline;

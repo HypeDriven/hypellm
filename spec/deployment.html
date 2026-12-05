@@ -1312,7 +1312,7 @@ guarantee, and they are checkable.</p>
 <code>POST /v1/jobs</code>; zero, the default, disables the endpoint. The pool size is what
 bounds how much long-running generation the router carries at once, and it is
 separate from <code>max_connections</code>: that is the point of the endpoint. See
-<a href="deferred-issues.html#jobs-are-in-memory-and-a-restart-loses-them">current limitations</a>
+<a href="deferred-issues.html#a-restart-loses-queued-jobs">current limitations</a>
 before relying on a job identifier across a restart. The bounds are
 <code>max_jobs_per_tenant</code>, <code>max_queued_jobs</code>, <code>max_queued_batch_jobs</code>
 (default half of <code>max_queued_jobs</code>), <code>max_job_result_bytes</code> and

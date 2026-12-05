@@ -14,9 +14,12 @@
     reason = "specification 18.2 permits these in tests"
 )]
 
+use hypellm_adapters::job::ProviderJobId;
+use hypellm_core::admission::PriorityClass;
 use hypellm_core::canonical::Operation;
-use hypellm_core::ids::TargetId;
+use hypellm_core::ids::{AliasId, PrincipalId, RequestId, TargetId, TenantId};
 use hypellm_core::time::Clock;
+use hypellm_router::job_resume::{Marker, Markers};
 use hypellm_router::routes::InferenceHandler;
 use hypellm_router::server::{Server, ServerConfig};
 use hypellm_router::testing::{
@@ -465,4 +468,169 @@ fn a_shim_that_fails_a_run_gets_the_job_run_again() {
     let view = h.wait_terminal(&job);
     assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
     assert_eq!(h.shim.submits().len(), 2, "the failed run was not retried");
+}
+
+// -- A restart under a running job ------------------------------------------
+
+/// The marker the previous process would have left for a job `shim_job` on
+/// the fixture's target, with `patience_ms` of patience left.
+fn left_running(h: &Harness, shim_job: &str, patience_ms: i64) -> String {
+    let job = hypellm_router::jobs::JobId::generate().unwrap();
+    let now = h.router.state.clock.wall_millis();
+    let marker = Marker {
+        job: job.clone(),
+        tenant: TenantId::new("acme").unwrap(),
+        principal: PrincipalId::new("svc:test").unwrap(),
+        alias: AliasId::new("mesh").unwrap(),
+        target: TargetId::new("trellis:img3d").unwrap(),
+        shim_job: ProviderJobId::parse(shim_job).unwrap(),
+        request_id: RequestId::from_u128(42),
+        class: PriorityClass::Standard,
+        created_wall_ms: now.saturating_sub(5_000),
+        deadline_wall_ms: now.saturating_add_signed(patience_ms),
+    };
+    Markers::open(h.router.dir.path()).unwrap().write(&marker).unwrap();
+    job.as_str().to_owned()
+}
+
+fn marker_path(h: &Harness, job: &str) -> std::path::PathBuf {
+    h.router.dir.path().join("jobs-running").join(job)
+}
+
+#[test]
+fn an_accepted_job_is_recorded_until_it_ends_and_never_with_its_prompt() {
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]);
+    script.polls_before_done = 6;
+    let h = Harness::start(script);
+    let job = h.submit(&mesh_job());
+    let until = Instant::now() + Duration::from_secs(10);
+    let recorded = loop {
+        if let Ok(bytes) = std::fs::read(marker_path(&h, &job)) {
+            break bytes;
+        }
+        assert!(Instant::now() < until, "no marker was written for the accepted job");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let marker = Marker::parse(&recorded).expect("a well-formed marker");
+    assert_eq!(marker.job.as_str(), job);
+    assert_eq!(marker.shim_job.as_str(), "sim_0001");
+    assert_eq!(marker.target.as_str(), "trellis:img3d");
+    assert_eq!(marker.tenant.as_str(), "acme");
+    let text = String::from_utf8_lossy(&recorded);
+    assert!(!text.contains("a chair") && !text.contains(PNG), "the marker carries the request: {text}");
+
+    let view = h.wait_terminal(&job);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
+    assert!(!marker_path(&h, &job).exists(), "the marker outlived its job");
+}
+
+/// Orchestration §11.8 names this property.
+#[test]
+fn a_restarted_router_reattaches_to_a_running_shim_job_without_resubmitting() {
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"the mesh")]);
+    script.polls_before_done = 2;
+    let h = Harness::start(script);
+    let job = left_running(&h, "sim_0001", 60_000);
+
+    assert_eq!(hypellm_router::jobs::resume_running(&h.router.state), 1);
+    let view = h.wait_terminal(&job);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
+    let result = h.call("GET", &format!("/v1/jobs/{job}/result"), "");
+    assert_eq!(result.status, 200);
+    assert!(result.body.ends_with(b"the mesh"));
+    assert!(h.shim.submits().is_empty(), "the resumed job was submitted again");
+    assert!(!marker_path(&h, &job).exists());
+}
+
+#[test]
+fn a_resumed_job_holds_its_shims_slot_so_a_new_job_waits_for_it() {
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]);
+    script.polls_before_done = 6;
+    let h = Harness::start(script);
+    let resumed = left_running(&h, "sim_0001", 60_000);
+    assert_eq!(hypellm_router::jobs::resume_running(&h.router.state), 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !h.shim.log().iter().any(|l| l.starts_with("GET /job/v1/jobs/sim_0001 ")) {
+        assert!(Instant::now() < until, "the resumed job never polled its shim");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Submitted while the resumed job runs: it must wait for the slot, not be
+    // sent to a shim that is busy with the other.
+    let fresh = h.submit(&mesh_job());
+    let view = h.wait_terminal(&resumed);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("succeeded"), "{view:?}");
+    h.wait_terminal(&fresh);
+    let log = h.shim.log();
+    let fetched = log.iter().position(|l| l.contains("/parts/")).expect("the resumed job fetched its part");
+    let submitted = log.iter().position(|l| l.starts_with("POST /job/v1/jobs ")).expect("the new job was submitted");
+    assert!(submitted > fetched, "a job was submitted while the resumed one held the shim: {log:?}");
+}
+
+#[test]
+fn a_job_its_shim_no_longer_knows_fails_instead_of_running_again() {
+    let h = Harness::start(ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]));
+    let job = left_running(&h, "sim_gone", 60_000);
+    assert_eq!(hypellm_router::jobs::resume_running(&h.router.state), 1);
+    let view = h.wait_terminal(&job);
+    assert_eq!(view.get("state").and_then(Value::as_str), Some("failed"), "{view:?}");
+    let error = view.get("error").map(|e| wire_json::to_string(e)).unwrap_or_default();
+    assert!(error.contains("lost_on_restart"), "{view:?}");
+    assert!(h.shim.submits().is_empty());
+    assert!(!marker_path(&h, &job).exists());
+}
+
+#[test]
+fn a_job_whose_patience_ran_out_while_the_router_was_down_is_not_resumed() {
+    let h = Harness::start(ShimScript::succeeding(Vec::new()));
+    let job = left_running(&h, "sim_0001", -1_000);
+    assert_eq!(hypellm_router::jobs::resume_running(&h.router.state), 0);
+    assert_eq!(h.call("GET", &format!("/v1/jobs/{job}"), "").status, 404);
+    assert!(!marker_path(&h, &job).exists());
+    assert!(h.shim.log().is_empty(), "the shim was asked about a job nobody waits for");
+}
+
+#[test]
+fn a_resumed_job_is_readable_by_its_tenant_only() {
+    let mut script = ShimScript::succeeding(vec![ShimPart::honest("mesh", "model/gltf-binary", b"m")]);
+    script.polls_before_done = 2;
+    let h = Harness::start(script);
+    let job = left_running(&h, "sim_0001", 60_000);
+    // Rewrite the marker as another tenant's job.
+    let path = marker_path(&h, &job);
+    let text = std::fs::read_to_string(&path).unwrap().replace("\"acme\"", "\"globex\"");
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(hypellm_router::jobs::resume_running(&h.router.state), 1);
+    assert_eq!(h.call("GET", &format!("/v1/jobs/{job}"), "").status, 404);
+}
+
+#[test]
+fn a_router_stopped_again_before_resuming_a_job_keeps_it_for_the_next_start() {
+    let shim = SimulatedShim::start(ShimScript::succeeding(Vec::new()));
+    let upstream = FakeUpstream::start(CannedResponse::json(200, "{}"));
+    let router = router_with_config(&upstream, &config(shim.address.port()));
+    let job = hypellm_router::jobs::JobId::generate().unwrap();
+    let now = router.state.clock.wall_millis();
+    Markers::open(router.dir.path())
+        .unwrap()
+        .write(&Marker {
+            job: job.clone(),
+            tenant: TenantId::new("acme").unwrap(),
+            principal: PrincipalId::new("svc:test").unwrap(),
+            alias: AliasId::new("mesh").unwrap(),
+            target: TargetId::new("trellis:img3d").unwrap(),
+            shim_job: ProviderJobId::parse("sim_0001").unwrap(),
+            request_id: RequestId::from_u128(1),
+            class: PriorityClass::Standard,
+            created_wall_ms: now,
+            deadline_wall_ms: now + 60_000,
+        })
+        .unwrap();
+    assert_eq!(hypellm_router::jobs::resume_running(&router.state), 1);
+
+    // Stopping before any worker took it: the worker discards it, and the
+    // marker must survive for the start after this one.
+    router.state.jobs().unwrap().shutdown();
+    hypellm_router::jobs::worker_loop(&router.state);
+    assert!(router.dir.path().join("jobs-running").join(job.as_str()).exists());
+    assert!(shim.log().is_empty());
 }

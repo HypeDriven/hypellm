@@ -934,8 +934,18 @@ impl Router {
             None
         };
         let job_poll_ms = config.settings.job_poll_ms;
+        // Where an accepted artifact job is recorded until it ends, so this
+        // start can find what the last one left running on its shims.
+        let markers = if spool.is_some() {
+            Some(
+                crate::job_resume::Markers::open(std::path::Path::new(&config.settings.state_dir))
+                    .map_err(|e| StartupError::Store(format!("the job markers: {e}")))?,
+            )
+        } else {
+            None
+        };
         let jobs = spool.map(|spool| {
-            Arc::new(crate::jobs::JobStore::new(crate::jobs::JobLimits {
+            let store = crate::jobs::JobStore::new(crate::jobs::JobLimits {
                 max_per_tenant: config.settings.max_jobs_per_tenant.max(1),
                 max_queued: config.settings.max_queued_jobs.max(1),
                 max_queued_batch: config
@@ -946,7 +956,11 @@ impl Router {
                     .unwrap_or(usize::MAX),
                 retention_ms: config.settings.job_retention_ms,
             })
-            .with_spool(spool, job_poll_ms))
+            .with_spool(spool, job_poll_ms);
+            Arc::new(match markers {
+                Some(markers) => store.with_markers(markers),
+                None => store,
+            })
         });
 
         let state = Arc::new(RouterState {
@@ -1200,6 +1214,9 @@ impl Router {
             let count = state.config().settings.job_workers;
             let mut handles = Vec::new();
             if state.jobs().is_some() {
+                // Before the first worker, so what the last process left
+                // running on its shims is followed ahead of anything new.
+                crate::jobs::resume_running(&state);
                 for index in 0..count {
                     let state = Arc::clone(&state);
                     handles.push(
