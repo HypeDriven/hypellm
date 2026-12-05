@@ -1063,7 +1063,7 @@ mod tests {
         let full = KeyRestriction {
             models: Some([AliasId::new("agent").unwrap(), AliasId::new("chat").unwrap()].into_iter().collect()),
             targets: Some([TargetId::new("spark:qwen").unwrap()].into_iter().collect()),
-            hosts: Some([HostId::new("spark-ef2f").unwrap()].into_iter().collect()),
+            hosts: Some([HostId::new("spark-1").unwrap()].into_iter().collect()),
             priority: Some(PriorityClass::Standard),
         };
         for restrictions in [KeyRestriction::default(), full] {

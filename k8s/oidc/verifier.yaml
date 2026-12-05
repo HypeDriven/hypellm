@@ -16,7 +16,7 @@ spec:
         app: verifier
     spec:
       nodeSelector:
-        kubernetes.io/hostname: desktop-oin3g16
+        kubernetes.io/hostname: NODE  # docker/local.env
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:

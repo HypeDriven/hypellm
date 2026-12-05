@@ -236,12 +236,16 @@ constraints shape it. It must be HTTPS, because the session cookie is
 any host but <code>localhost</code>. And the proxy answers <code>/metrics</code> itself instead of
 forwarding it, because the management listener serves metrics unauthenticated.
 The served origin has to be added to <code>cors_origins</code> as well.</p>
-<p><a href="../k8s"><code>k8s/</code></a> and <a href="../docker/hypellm.conf"><code>docker/hypellm.conf</code></a> in this
+<p><a href="../k8s"><code>k8s/</code></a> and <a href="../docker/hypellm.example.conf"><code>docker/hypellm.example.conf</code></a> in this
 repository are a worked example: a pod in which a <code>tailscale/tailscale</code>
 container and the router share one network namespace. Making the pod itself a
 tailnet node means nothing has to bind a host's overlay address, which Docker
 Desktop could not do at all (it accepted <code>-p 100.64.x.y:port:port</code> and bound
 nothing, because its daemon runs in a VM with no overlay interface).</p>
+<p>Two files are the machine's own and not tracked: <code>docker/hypellm.conf</code>, copied from
+the example, and <code>docker/local.env</code>, copied from <a href="../docker/local.example.env"><code>docker/local.example.env</code></a>,
+which names the k3s node every pod is pinned to and the LAN address inference is published on.
+<code>just up</code> refuses to start without either.</p>
 <h3 id="single-secure-node">Single secure node</h3>
 <p>TLS edge on the same host, admin listener on a separate socket or network,
 platform secrets, system service sandbox. This is the intended production
@@ -342,7 +346,7 @@ then mark every session it opens as a break-glass session — which is accurate.
 <li><strong>Five failures lock one account for a minute.</strong> The lockout is checked before
 the password is hashed, so a locked account is cheap to refuse; the right
 password does not reopen it early.</li>
-<li><strong><code>docker/hypellm.conf</code> ships <code>admin</code>/<code>admin</code>.</strong> The router logs <code>critical</code>
+<li><strong><code>docker/hypellm.example.conf</code> ships <code>admin</code>/<code>admin</code>.</strong> The router logs <code>critical</code>
 <code>startup.default_password_in_use</code> for any account whose password is its own
 username, on every start, until it is changed.</li>
 </ul>

@@ -370,7 +370,7 @@ fn random_bytes_are_rejected_without_panicking() {
 #[test]
 fn a_restriction_record_never_decodes_looser_than_it_was_written() {
     let seeds: &[&[u8]] = &[
-        br#"{"id":"0123456789abcdef","models":["agent","chat"],"targets":["spark:qwen"],"hosts":["spark-ef2f"],"priority":"batch"}"#,
+        br#"{"id":"0123456789abcdef","models":["agent","chat"],"targets":["spark:qwen"],"hosts":["spark-1"],"priority":"batch"}"#,
         br#"{"id":"0123456789abcdef","models":["agent"],"targets":null,"hosts":null,"priority":null}"#,
         br#"{"id":"0123456789abcdef","models":null,"targets":null,"hosts":null,"priority":"standard"}"#,
     ];

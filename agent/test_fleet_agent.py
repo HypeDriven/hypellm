@@ -674,8 +674,8 @@ RIG_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiB
 
 def offered(**overrides):  # type: ignore[no-untyped-def]
     host = {
-        "id": "rig", "arch": "x86_64", "address": "192.168.1.20", "ssh_user": "albert",
-        "host_key": RIG_KEY, "data_dir": "/home/albert/.hypellm",
+        "id": "rig", "arch": "x86_64", "address": "192.168.1.20", "ssh_user": "ops",
+        "host_key": RIG_KEY, "data_dir": "/home/ops/.hypellm",
         "accelerators": [{"id": "rig-gpu0", "index": 0}],
     }
     host.update(overrides)
@@ -717,8 +717,8 @@ class EnrollTest(unittest.TestCase):
         before = self.agent.digest
         self.assertEqual(self.offer(offered()), "OK 1")
         host = self.agent.fleet.hosts["rig"]
-        self.assertEqual(host.ssh, "albert@192.168.1.20")
-        self.assertEqual(host.disk_path, "/home/albert/.hypellm")
+        self.assertEqual(host.ssh, "ops@192.168.1.20")
+        self.assertEqual(host.disk_path, "/home/ops/.hypellm")
         self.assertIn("StrictHostKeyChecking=yes", host.ssh_options)
         self.assertIn(f"UserKnownHostsFile={self.known}", host.ssh_options)
         self.assertIn("HostKeyAlias=hypellm.rig", host.ssh_options)
@@ -1155,11 +1155,11 @@ class CopyTest(unittest.TestCase):
 RUN_FLEET = {
     "hosts": [
         {
-            "id": "rig", "arch": "x86_64", "ssh": "albert@rig.test",
-            "data_dir": "/home/albert/.hypellm",
+            "id": "rig", "arch": "x86_64", "ssh": "ops@rig.test",
+            "data_dir": "/home/ops/.hypellm",
             "accelerators": [{"id": "rig-gpu1", "index": 1}],
         },
-        {"id": "bare", "arch": "x86_64", "ssh": "albert@bare.test"},
+        {"id": "bare", "arch": "x86_64", "ssh": "ops@bare.test"},
     ],
     "artifacts": [
         {"id": "llama-server", "arch": "x86_64", "digest": "sha256:abc",
@@ -1202,7 +1202,7 @@ class RunTemplateTest(unittest.TestCase):
         mkdir, create, label = agent_module.container_plan(
             deployment, fleet.hosts["rig"], fleet.artifacts["llama-server"]
         )
-        self.assertEqual(mkdir, ["mkdir", "-p", "/home/albert/.hypellm/containers/rig-qwen"])
+        self.assertEqual(mkdir, ["mkdir", "-p", "/home/ops/.hypellm/containers/rig-qwen"])
         self.assertEqual(
             create,
             [
@@ -1210,7 +1210,7 @@ class RunTemplateTest(unittest.TestCase):
                 "--label", f"hypellm.template={label}",
                 "--gpus", "device=1",
                 "-p", "192.168.1.20:8080:8080",
-                "-v", "/home/albert/.hypellm/containers/rig-qwen:/state",
+                "-v", "/home/ops/.hypellm/containers/rig-qwen:/state",
                 "-e", "LLAMA_ARG_CTX_SIZE=131072",
                 "--restart", "no",
                 "llama-server:b5000", "--model", "/state/qwen.gguf", "--port", "8080",

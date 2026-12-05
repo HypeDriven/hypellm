@@ -109,7 +109,7 @@ fn fleet(socket: &str, published: bool) -> FleetConfig {
     fleet
 }
 
-const REPORT: &str = r#"{"address":"192.168.1.20","arch":"x86_64","hostname":"rig","ssh_user":"albert","data_dir":"/home/albert/.hypellm","memory_bytes":68719476736,"gpus":[{"index":0,"name":"RTX 4090","memory_bytes":25769803776}],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M host@x","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}"#;
+const REPORT: &str = r#"{"address":"192.168.1.20","arch":"x86_64","hostname":"rig","ssh_user":"ops","data_dir":"/home/ops/.hypellm","memory_bytes":68719476736,"gpus":[{"index":0,"name":"RTX 4090","memory_bytes":25769803776}],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M host@x","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}"#;
 
 struct Harness {
     runtime: FleetRuntime,

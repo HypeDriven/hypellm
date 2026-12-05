@@ -417,7 +417,7 @@ fn no_enrollment_body_registers_a_machine_without_the_token() {
     wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
     let wrong = String::from_utf8(wrong).unwrap();
     let seed = format!(
-        r#"{{"token":"{wrong}","address":"192.168.1.20","arch":"x86_64","hostname":"rig","ssh_user":"albert","data_dir":"/home/albert/.hypellm","memory_bytes":68719476736,"gpus":[],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}}"#
+        r#"{{"token":"{wrong}","address":"192.168.1.20","arch":"x86_64","hostname":"rig","ssh_user":"ops","data_dir":"/home/ops/.hypellm","memory_bytes":68719476736,"gpus":[],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}}"#
     );
     let mut rng = Rng::new(0x00ad_0e01);
     let mut headers = wire_http1::Headers::default();

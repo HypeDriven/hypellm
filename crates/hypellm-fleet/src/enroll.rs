@@ -1181,8 +1181,8 @@ mod tests {
     fn report() -> Value {
         wire_json::parse_str(
             &format!(
-                r#"{{"address":"192.168.1.20","arch":"x86_64","hostname":"spark-1","ssh_user":"albert",
-                "data_dir":"/home/albert/.hypellm","memory_bytes":68719476736,
+                r#"{{"address":"192.168.1.20","arch":"x86_64","hostname":"spark-1","ssh_user":"ops",
+                "data_dir":"/home/ops/.hypellm","memory_bytes":68719476736,
                 "gpus":[{{"index":1,"name":"RTX 4090","memory_bytes":25769803776}},{{"index":0,"name":"RTX 4090","memory_bytes":25769803776}}],
                 "ssh_host_key":"{HOST_KEY}","device_key":{},"kit_version":"1.0.0"}}"#,
                 wire_json::escape_string(DEVICE_KEY)

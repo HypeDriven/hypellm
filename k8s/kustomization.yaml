@@ -14,3 +14,16 @@ configMapGenerator:
     files:
       - hypellm.conf=../docker/hypellm.conf
       - serve.json=../docker/tailscale-serve.json
+  - name: hypellm-local
+    envs:
+      - ../docker/local.env
+# This machine's own values (docker/local.env, not tracked; docker/local.example.env shows the
+# shape). The node name goes into every nodeSelector here; the publisher reads the LAN address
+# from the ConfigMap itself.
+replacements:
+  - source: {kind: ConfigMap, name: hypellm-local, fieldPath: data.NODE}
+    targets:
+      - select: {kind: Deployment}
+        fieldPaths: ["spec.template.spec.nodeSelector.[kubernetes.io/hostname]"]
+      - select: {kind: CronJob}
+        fieldPaths: ["spec.jobTemplate.spec.template.spec.nodeSelector.[kubernetes.io/hostname]"]

@@ -7,3 +7,18 @@ labels:
       app.kubernetes.io/part-of: hypellm
 resources:
   - verifier.yaml
+configMapGenerator:
+  - name: hypellm-local
+    envs:
+      - ../../docker/local.env
+    options:
+      # Only read here, for the replacement below; k8s/ is what applies it.
+      annotations: {config.kubernetes.io/local-config: "true"}
+# This machine's own values (docker/local.env, not tracked; docker/local.example.env shows the
+# shape). The node name goes into every nodeSelector here; the publisher reads the LAN address
+# from the ConfigMap itself.
+replacements:
+  - source: {kind: ConfigMap, name: hypellm-local, fieldPath: data.NODE}
+    targets:
+      - select: {kind: Deployment}
+        fieldPaths: ["spec.template.spec.nodeSelector.[kubernetes.io/hostname]"]

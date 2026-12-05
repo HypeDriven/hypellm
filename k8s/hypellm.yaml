@@ -27,7 +27,7 @@ spec:
         app: hypellm
     spec:
       nodeSelector:
-        kubernetes.io/hostname: desktop-oin3g16
+        kubernetes.io/hostname: NODE  # docker/local.env
       hostname: hypellm-router
       automountServiceAccountToken: false
       enableServiceLinks: false

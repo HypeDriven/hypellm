@@ -922,7 +922,7 @@ DELETE /v1/jobs/{id}        → cancel; releases reservations and any activation
 <tr>
 <td>TRELLIS (<code>TRELLIS-image-large</code>)</td>
 <td>image → 3D</td>
-<td><code>rtx4090</code> :7871; <code>spark-ff25</code> (stopped)</td>
+<td><code>rtx4090</code> :7871; <code>spark-2</code> (stopped)</td>
 <td>HTTP, synchronous, behind a global lock</td>
 <td>22–55 s; minutes for the first call after a restart</td>
 <td>GLB and PLY files, fetched by URL afterwards</td>
@@ -930,7 +930,7 @@ DELETE /v1/jobs/{id}        → cancel; releases reservations and any activation
 <tr>
 <td>FLUX.2 klein (<code>flux2-klein</code>)</td>
 <td><code>text-to-image</code></td>
-<td><code>rtx4090</code> :7870; <code>spark-ff25</code> (stopped)</td>
+<td><code>rtx4090</code> :7870; <code>spark-2</code> (stopped)</td>
 <td>HTTP, synchronous, behind a lock</td>
 <td>83–155 s</td>
 <td>PNG files, or base64</td>
@@ -938,7 +938,7 @@ DELETE /v1/jobs/{id}        → cancel; releases reservations and any activation
 <tr>
 <td>YuE2 (<code>yue2_3b_bf16</code>)</td>
 <td><code>text-to-music</code></td>
-<td><code>spark-ff25</code> :8188, <code>node0</code> :8188; <code>rtx4090</code> (created, not running)</td>
+<td><code>spark-2</code> :8188, <code>node0</code> :8188; <code>rtx4090</code> (created, not running)</td>
 <td>ComfyUI: submit a node graph, poll its history</td>
 <td>about 2 min for a 45 s song, cold</td>
 <td>FLAC on the host's volume</td>
@@ -946,7 +946,7 @@ DELETE /v1/jobs/{id}        → cancel; releases reservations and any activation
 <tr>
 <td>MiniMax-H3</td>
 <td><code>audio-to-video</code></td>
-<td><code>spark-ef2f</code> :7860, its conditioner on <code>rtx4090</code> :8896; <code>rtx4090</code> (created, not running)</td>
+<td><code>spark-1</code> :7860, its conditioner on <code>rtx4090</code> :8896; <code>rtx4090</code> (created, not running)</td>
 <td>Gradio, synchronous, behind a lock; refuses a prompt whose conditioning file is not already on the host</td>
 <td>about 9 min per 12 s scene; up to 21 min at 1080p</td>
 <td>MP4</td>

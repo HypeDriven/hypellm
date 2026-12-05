@@ -98,7 +98,7 @@ fn public(admin: &Harness, path: &str, body: &str, origin: Option<&str>) -> (u16
 
 fn report(token: &str, data_dir: &str) -> String {
     format!(
-        r#"{{"token":"{token}","address":"192.168.1.20","arch":"x86_64","hostname":"rig","ssh_user":"albert","data_dir":"{data_dir}","memory_bytes":68719476736,"gpus":[{{"index":0,"name":"RTX 4090","memory_bytes":25769803776}}],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M host@rig","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}}"#
+        r#"{{"token":"{token}","address":"192.168.1.20","arch":"x86_64","hostname":"rig","ssh_user":"ops","data_dir":"{data_dir}","memory_bytes":68719476736,"gpus":[{{"index":0,"name":"RTX 4090","memory_bytes":25769803776}}],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M host@rig","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}}"#
     )
 }
 
@@ -106,7 +106,7 @@ fn register(admin: &Harness, token: &str) -> (u16, Value) {
     public(
         admin,
         "/fleet/v1/enroll:complete",
-        &report(token, "/home/albert/.hypellm"),
+        &report(token, "/home/ops/.hypellm"),
         None,
     )
 }
@@ -271,7 +271,7 @@ fn a_hostile_registration_is_refused_and_does_not_spend_the_token() {
     let (status, value) = public(
         &admin,
         "/fleet/v1/enroll:complete",
-        &report(&token, "/home/albert/../../etc"),
+        &report(&token, "/home/ops/../../etc"),
         None,
     );
     assert_eq!(status, 400, "{value:?}");

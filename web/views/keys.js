@@ -1384,7 +1384,7 @@ function createForm(ctx, state, { secretRegion, onCreated }) {
     type: 'text',
     autocomplete: 'off',
     spellcheck: 'false',
-    placeholder: '192.168.8.0/24, 100.64.0.0/10',
+    placeholder: '192.168.1.0/24, 100.64.0.0/10',
   });
 
   // Narrowing at creation. The choices are the principal's ceiling, read from

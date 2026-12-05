@@ -26,3 +26,6 @@
 # Byte-cache from running the reference agent's tests. `agent/` is deliberately
 # outside the Rust workspace, so nothing in `target/` covers it.
 __pycache__/
+# This machine's own configuration: copied from the .example files beside them.
+/docker/hypellm.conf
+/docker/local.env

@@ -546,7 +546,7 @@ fn no_interleaving_of_lease_operations_leaks_a_lease() {
 }
 
 /// A registration as a slave sends it, for the mutator to start from.
-const REGISTRATION_SEED: &str = r#"{"address":"192.168.1.20","arch":"x86_64","hostname":"spark-1","ssh_user":"albert","data_dir":"/home/albert/.hypellm","memory_bytes":68719476736,"gpus":[{"index":0,"name":"RTX 4090","memory_bytes":25769803776}],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M host@x","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}"#;
+const REGISTRATION_SEED: &str = r#"{"address":"192.168.1.20","arch":"x86_64","hostname":"spark-1","ssh_user":"ops","data_dir":"/home/ops/.hypellm","memory_bytes":68719476736,"gpus":[{"index":0,"name":"RTX 4090","memory_bytes":25769803776}],"ssh_host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINaR4JuJGhj5Y/y0fV0dwnAAHCoxBRNiBi5JkRlcQU2M host@x","device_key":"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAX5iBIxDSO2VYlfFZRE/T1VJfwE4OL9kokNcCposqRRI=\n-----END PUBLIC KEY-----\n","kit_version":"1.0.0"}"#;
 
 #[test]
 fn no_accepted_registration_carries_a_value_that_escapes_a_file_or_a_shell() {

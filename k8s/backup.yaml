@@ -27,7 +27,7 @@ spec:
           restartPolicy: Never
           # hostPath state: the job has to run where the router's directories are.
           nodeSelector:
-            kubernetes.io/hostname: desktop-oin3g16
+            kubernetes.io/hostname: NODE  # docker/local.env
           automountServiceAccountToken: false
           enableServiceLinks: false
           securityContext:

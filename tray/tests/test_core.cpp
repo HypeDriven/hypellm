@@ -54,11 +54,11 @@ constexpr const char* kTraffic = R"({
   }
 })";
 
-std::string usageJson(std::uint64_t since, std::uint64_t albertOut, std::uint64_t bobOut, std::uint64_t keyOut) {
+std::string usageJson(std::uint64_t since, std::uint64_t aliceOut, std::uint64_t bobOut, std::uint64_t keyOut) {
     return "{\"object\":\"list\",\"data\":["
-           "{\"principal\":\"albert\",\"alias\":\"fast\",\"target\":\"local-qwen\",\"operation\":\"chat\",\"status\":\"success\",\"cost_class\":1,"
-           "\"requests\":10,\"input_tokens\":4000,\"output_tokens\":" + std::to_string(albertOut) + ",\"cached_input_tokens\":0,\"reasoning_tokens\":0,\"estimated_requests\":0,\"aggregated\":false},"
-           "{\"principal\":\"albert\",\"alias\":\"fast\",\"target\":\"local-qwen\",\"operation\":\"chat\",\"status\":\"client_error\",\"cost_class\":1,"
+           "{\"principal\":\"alice\",\"alias\":\"fast\",\"target\":\"local-qwen\",\"operation\":\"chat\",\"status\":\"success\",\"cost_class\":1,"
+           "\"requests\":10,\"input_tokens\":4000,\"output_tokens\":" + std::to_string(aliceOut) + ",\"cached_input_tokens\":0,\"reasoning_tokens\":0,\"estimated_requests\":0,\"aggregated\":false},"
+           "{\"principal\":\"alice\",\"alias\":\"fast\",\"target\":\"local-qwen\",\"operation\":\"chat\",\"status\":\"client_error\",\"cost_class\":1,"
            "\"requests\":1,\"input_tokens\":10,\"output_tokens\":0,\"cached_input_tokens\":0,\"reasoning_tokens\":0,\"estimated_requests\":1,\"aggregated\":false},"
            "{\"principal\":\"bob\",\"alias\":\"smart\",\"target\":\"anthropic-sonnet\",\"operation\":\"chat\",\"status\":\"success\",\"cost_class\":3,"
            "\"requests\":2,\"input_tokens\":900,\"output_tokens\":" + std::to_string(bobOut) + ",\"cached_input_tokens\":0,\"reasoning_tokens\":0,\"estimated_requests\":0,\"aggregated\":false},"
@@ -207,7 +207,7 @@ int main() {
     check(usage.has_value(), "usage view is understood");
     check(usage && usage->tenantWide, "tenant-wide scope is recognised");
     check(usage && usage->principals.size() == 2, "rows fold to one counter per principal");
-    check(usage && usage->principals[0].id == "albert" && usage->principals[0].requests == 11 && usage->principals[0].inputTokens == 4010,
+    check(usage && usage->principals[0].id == "alice" && usage->principals[0].requests == 11 && usage->principals[0].inputTokens == 4010,
           "a principal's rows sum across status");
     check(usage && usage->targets.size() == 2 && usage->targets[0].id == "local-qwen" && usage->targets[0].outputTokens == 500,
           "rows fold to one counter per target");
@@ -255,12 +255,12 @@ int main() {
     // reset by an epoch change or a counter going backwards.
     {
         RateTracker tracker(60000);
-        std::vector<UsageCounter> counters{{"albert", 1, 100, 1000}};
+        std::vector<UsageCounter> counters{{"alice", 1, 100, 1000}};
         tracker.observe(counters, 1000, 0);
-        check(!tracker.rate("albert", 0), "one sample is not a rate");
-        counters[0] = {"albert", 3, 300, 3000};
+        check(!tracker.rate("alice", 0), "one sample is not a rate");
+        counters[0] = {"alice", 3, 300, 3000};
         tracker.observe(counters, 1000, 10000);
-        auto rate = tracker.rate("albert", 10000);
+        auto rate = tracker.rate("alice", 10000);
         check(rate && near(rate->outputPerSecond, 200.0) && near(rate->inputPerSecond, 20.0) && near(rate->requestsPerSecond, 0.2),
               "rate is the counter delta over the elapsed time");
         check(!tracker.rate("nobody", 10000), "an unknown series has no rate");
@@ -268,25 +268,25 @@ int main() {
         // Nothing new for a while: the oldest sample falls out of the window and
         // the rate follows the recent, flat stretch rather than the old burst.
         for (Millis at = 20000; at <= 80000; at += 10000) tracker.observe(counters, 1000, at);
-        rate = tracker.rate("albert", 80000);
+        rate = tracker.rate("alice", 80000);
         check(rate && near(rate->outputPerSecond, 0.0), "a burst older than the window no longer counts");
 
         // Silence past the window is stale, not zero.
-        check(!tracker.rate("albert", 200000), "a series with no recent sample has no rate");
+        check(!tracker.rate("alice", 200000), "a series with no recent sample has no rate");
 
         // The router restarted: the epoch changes, and the old samples go.
-        counters[0] = {"albert", 1, 10, 10};
+        counters[0] = {"alice", 1, 10, 10};
         tracker.observe(counters, 2000, 90000);
-        check(!tracker.rate("albert", 90000), "an epoch change discards the previous samples");
-        counters[0] = {"albert", 2, 20, 30};
+        check(!tracker.rate("alice", 90000), "an epoch change discards the previous samples");
+        counters[0] = {"alice", 2, 20, 30};
         tracker.observe(counters, 2000, 100000);
-        rate = tracker.rate("albert", 100000);
+        rate = tracker.rate("alice", 100000);
         check(rate && near(rate->outputPerSecond, 2.0), "rates resume from the new epoch");
 
         // A counter going backwards under the same epoch also restarts.
-        counters[0] = {"albert", 1, 5, 5};
+        counters[0] = {"alice", 1, 5, 5};
         tracker.observe(counters, 2000, 110000);
-        check(!tracker.rate("albert", 110000), "a counter that went backwards restarts its series");
+        check(!tracker.rate("alice", 110000), "a counter that went backwards restarts its series");
 
         RateTracker bounded(60000, 2, 4);
         std::vector<UsageCounter> many{{"a", 1, 1, 1}, {"b", 1, 1, 1}, {"c", 1, 1, 1}};
@@ -351,16 +351,16 @@ int main() {
               "the busiest model is first and drawn active");
         check(rows[1].caption.rfind("2/4 +1 queued", 0) == 0, "model caption shows occupancy and queue");
         check(rows[1].caption.find("200 tok/s") != std::string::npos, "model caption carries the target's rate");
-        const MonitorRow* albert = nullptr;
+        const MonitorRow* alice = nullptr;
         const MonitorRow* bob = nullptr;
         for (const auto& row : rows) {
-            if (row.kind == RowKind::Principal && row.label == "albert") albert = &row;
+            if (row.kind == RowKind::Principal && row.label == "alice") alice = &row;
             if (row.kind == RowKind::Principal && row.label == "bob") bob = &row;
         }
-        check(albert && bob, "both active principals are listed");
-        check(albert && near(*albert->fraction, 1.0) && bob && near(*bob->fraction, 0.05), "user bars are relative to the fastest user");
-        check(albert && albert->caption == "200 tok/s", "user caption is output tokens per second");
-        check(albert && albert->tooltip.find("in 0.00 tok/s") != std::string::npos, "user tooltip separates input and output rates");
+        check(alice && bob, "both active principals are listed");
+        check(alice && near(*alice->fraction, 1.0) && bob && near(*bob->fraction, 0.05), "user bars are relative to the fastest user");
+        check(alice && alice->caption == "200 tok/s", "user caption is output tokens per second");
+        check(alice && alice->tooltip.find("in 0.00 tok/s") != std::string::npos, "user tooltip separates input and output rates");
         bool keyShortened = false;
         for (const auto& row : rows) if (row.kind == RowKind::Key && row.label == "e75e4806…") keyShortened = true;
         check(keyShortened, "key identifiers are shortened on the monitor");

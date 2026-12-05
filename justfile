@@ -9,8 +9,11 @@
 #   just tailnet    the tailnet node: address, routes, who can reach it
 #   just oidc       write the OAuth secret from .env, start the verifier
 #
-# `just --list` prints the rest. The manifests are in k8s/; kstack and the
-# cluster conventions are described in ~/system/docs/k3s.md.
+# `just --list` prints the rest. The manifests are in k8s/.
+#
+# Two files are this machine's own and not tracked: docker/hypellm.conf (from
+# docker/hypellm.example.conf) and docker/local.env (from
+# docker/local.example.env: the k3s node and the LAN address).
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set dotenv-load := false
@@ -26,9 +29,9 @@ kubectl := "kubectl --context " + env("KUBE_CONTEXT", "fleet") + " -n " + ns
 # health check and printed URL uses — a stale one sends the reader to an
 # address nothing is listening on. k8s/publish.yaml publishes each listener to
 # the same port on 127.0.0.1, so the configured ports are also the host's.
-inference_port := `sed -n 's/.*inference_listen=[^:]*:\([0-9]*\).*/\1/p' docker/hypellm.conf | head -1`
-admin_port     := `sed -n 's/.*admin_listen=[^:]*:\([0-9]*\).*/\1/p' docker/hypellm.conf | head -1`
-metrics_port   := `sed -n 's/.*metrics_listen=[^:]*:\([0-9]*\).*/\1/p' docker/hypellm.conf | head -1`
+inference_port := `sed -n 's/.*inference_listen=[^:]*:\([0-9]*\).*/\1/p' docker/hypellm.conf 2>/dev/null | head -1 || true`
+admin_port     := `sed -n 's/.*admin_listen=[^:]*:\([0-9]*\).*/\1/p' docker/hypellm.conf 2>/dev/null | head -1 || true`
+metrics_port   := `sed -n 's/.*metrics_listen=[^:]*:\([0-9]*\).*/\1/p' docker/hypellm.conf 2>/dev/null | head -1 || true`
 
 # Bind-mount roots. Covered by .gitignore's /run rule; nothing here is
 # committable, and run/secrets is the router's root of trust.
@@ -50,9 +53,9 @@ verifier_dir  := justfile_directory() / "run" / "verifier"
 # The one-shot tools below (`check`, `password`, `shell`, secret generation)
 # run as the invoking user so the bind-mounted files stay readable from the
 # host without sudo. The pod runs as uid/gid 1000 for the same reason.
-# The LAN publisher in k8s/publish.yaml binds this address; keep the two in step.
-lan_addr := "192.168.8.170"
-lan_net  := "192.168.8.0/24"
+# The LAN address k8s/publish.yaml binds, read from the same file it is.
+lan_addr := `sed -n 's/^LAN_ADDR=//p' docker/local.env 2>/dev/null || true`
+lan_net  := `sed -n 's/^LAN_NET=//p' docker/local.env 2>/dev/null || true`
 
 uid := `id -u`
 gid := `id -g`
@@ -67,7 +70,7 @@ _default:
 # Compose-era failure where a restarted sidecar stranded the router in a dead
 # namespace cannot happen here.
 [doc('Build the image, start the router, and print where it is listening')]
-up: _ports _dirs build _secrets _authkey
+up: _local _ports _dirs build _secrets _authkey
     kstack load {{image}}
     kstack apply {{ns}}
     kstack roll {{ns}} {{image}}
@@ -585,7 +588,7 @@ tailnet:
 
 # WSL's mirrored mode puts the LAN address on this distro, but the Hyper-V
 # firewall in front of it blocks inbound by default. One rule, inference only,
-# from the LAN only — the same shape as the k3s rules lan-stage1.ps1 adds.
+# from the LAN only — the same shape as the cluster's own k3s firewall rules.
 # Changes the Windows host, so it asks for elevation (a UAC prompt).
 [doc('Allow LAN peers through the Hyper-V firewall to the inference port')]
 lan-firewall:
@@ -646,6 +649,17 @@ _ports:
         echo "the configuration, so those two files are the only ones to edit." >&2
         exit 1
     fi
+
+# The two untracked files every manifest and printed address is built from.
+_local:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for f in hypellm.conf local.env; do
+        [ -f "docker/$f" ] && continue
+        example="docker/${f%.*}.example.${f##*.}"
+        echo "docker/$f is missing: copy $example and fill in this machine's values" >&2
+        exit 1
+    done
 
 # hostPath volumes are declared `type: Directory`, so they have to exist, owned
 # by the invoking user, before the pod starts.
@@ -781,7 +795,7 @@ _ts_name:
 # Can the pod reach every configured provider address?
 #
 # Under Docker Desktop this repaired a routing collision: a compose network on
-# 192.168.0.0/20 contains the Sparks' 192.168.8.0/24 and swallowed their
+# 192.168.0.0/20 contained the LAN subnet the slaves are on and swallowed their
 # packets. Pods are on 10.42.0.0/16, which collides with nothing on the LAN, so
 # there is nothing to repair; what is left is the check, run from inside the
 # router's namespace, which is the vantage point that matters.
