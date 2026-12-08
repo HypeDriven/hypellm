@@ -763,19 +763,38 @@ impl PolicySnapshot {
         merged
     }
 
-    /// Run every eligibility filter, then score. Filters come first and are
-    /// never expressible as penalties (specification 6.3).
-    fn evaluate(
+    /// Targets available to the caller's base alias, binding and capability policy.
+    ///
+    /// Discovery has no request from which to evaluate budgets, modalities or
+    /// capacity. This uses the same security filters as routing and leaves
+    /// the target health and administrative gates to the caller.
+    #[must_use]
+    pub fn chat_discovery_targets(&self, ctx: &RoutingContext<'_>, alias: &Alias) -> Vec<&Target> {
+        if !self.authorizes(ctx, &alias.id, Operation::Chat) {
+            return Vec::new();
+        }
+        let merged = self.merge_bindings(ctx, &alias.id);
+        alias
+            .permitted_targets
+            .iter()
+            .filter_map(|id| self.targets.get(id))
+            .filter(|target| {
+                self.target_policy(ctx, alias, target, &merged).is_ok()
+                    && target.capabilities.supports_operation(Operation::Chat)
+                    && alias
+                        .capability
+                        .is_none_or(|verb| target.capabilities.supports_capability(verb))
+            })
+            .collect()
+    }
+
+    fn target_policy(
         &self,
         ctx: &RoutingContext<'_>,
-        req: &CanonicalRequest,
         alias: &Alias,
         target: &Target,
         merged: &MergedBindings,
-        live: &dyn LiveState,
-    ) -> Result<Candidate, ExclusionReason> {
-        // -- Security and compliance filters -------------------------------
-
+    ) -> Result<&Provider, ExclusionReason> {
         if merged.is_denied(target) {
             return Err(ExclusionReason::DeniedByPolicy);
         }
@@ -818,6 +837,22 @@ impl PolicySnapshot {
             // under any tenant's scope.
             return Err(ExclusionReason::CredentialScopeMismatch);
         }
+
+        Ok(provider)
+    }
+
+    /// Run every eligibility filter, then score. Filters come first and are
+    /// never expressible as penalties (specification 6.3).
+    fn evaluate(
+        &self,
+        ctx: &RoutingContext<'_>,
+        req: &CanonicalRequest,
+        alias: &Alias,
+        target: &Target,
+        merged: &MergedBindings,
+        live: &dyn LiveState,
+    ) -> Result<Candidate, ExclusionReason> {
+        let provider = self.target_policy(ctx, alias, target, merged)?;
 
         if !target.satisfies_residency(req.limits.residency.as_ref()) {
             return Err(ExclusionReason::ResidencyMismatch);

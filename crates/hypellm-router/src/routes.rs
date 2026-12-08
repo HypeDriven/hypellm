@@ -8,6 +8,7 @@
 //! | `POST /v1/responses` | MUST for new integrations |
 //! | `POST /v1/embeddings` | SHOULD |
 //! | `GET /v1/models` | MUST, authorized aliases only |
+//! | `GET /v1/model-availability` | Native extension, cached status for the same aliases |
 //! | `POST /v1/messages` | SHOULD, Anthropic profile |
 //! | `GET /health/live`, `/health/ready` | MUST, no sensitive provider detail |
 //! | `POST /v1/tokenize` | MAY |
@@ -21,15 +22,18 @@ use hypellm_auth::{Principal, Scope, apikey};
 use hypellm_core::canonical::{CanonicalRequest, ClientProtocol, Operation};
 use hypellm_core::error::{ErrorCode, RouterError};
 use hypellm_core::event::{CanonicalEvent, FinishReason};
+use hypellm_core::health::{BreakerState, HealthRegistry, ProbeState};
 use hypellm_core::ids::{GroupId, RequestId};
 use hypellm_core::policy::RoutingContext;
+use hypellm_core::target::{AdminState, Target};
 use hypellm_core::time::{Clock, Deadline};
 use hypellm_crypto::random;
+use hypellm_fleet::state::FleetSnapshot;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use wire_http1::{Method, RequestHead, ResponseBuilder};
-use wire_json::Limits as JsonLimits;
+use wire_json::{Limits as JsonLimits, Object, Value};
 
 use crate::dispatch::{AccumulatingSink, EventSink, SinkClosed, WaitStatus};
 use crate::pipeline;
@@ -181,7 +185,12 @@ impl Handler for InferenceHandler {
         };
 
         match (&head.method, head.path.as_str()) {
-            (Method::Get, "/v1/models") => list_models(&self.state, &principal, writer),
+            (Method::Get, "/v1/models") => {
+                list_models(&self.state, &principal, writer, ModelList::Catalog)
+            }
+            (Method::Get, "/v1/model-availability") => {
+                list_models(&self.state, &principal, writer, ModelList::Availability)
+            }
             (Method::Post, "/v1/chat/completions") => self.inference(
                 head,
                 body,
@@ -1415,6 +1424,7 @@ fn is_known_path(path: &str) -> bool {
             | "/v1/embeddings"
             | "/v1/messages"
             | "/v1/models"
+            | "/v1/model-availability"
             | "/v1/rerank"
             | "/v1/tokenize"
             | "/v1/jobs"
@@ -1575,10 +1585,16 @@ fn groups_for(
         .collect()
 }
 
+enum ModelList {
+    Catalog,
+    Availability,
+}
+
 fn list_models(
     state: &RouterState,
     principal: &Principal,
     writer: &mut ClientWriter,
+    list: ModelList,
 ) -> io::Result<Disposition> {
     if !principal.has_scope(Scope::Models) && !principal.has_scope(Scope::Inference) {
         let error = RouterError::new(
@@ -1605,14 +1621,129 @@ fn list_models(
     // one they are authorized to be served by, and neither is one the key it
     // asked with is narrowed away from.
     let visible = config.snapshot.servable_aliases(&context, Operation::Chat);
-    let entries: Vec<(&str, Option<&str>)> = visible
-        .iter()
-        .map(|alias| (alias.id.as_str(), alias.description.as_deref()))
-        .collect();
-
-    let payload = openai::render_models(&entries, wall_seconds(state.clock.as_ref()));
-    write_json_plain(writer, 200, &payload)?;
+    let (payload, no_store) = match list {
+        ModelList::Catalog => {
+            let entries: Vec<_> = visible
+                .iter()
+                .map(|alias| (alias.id.as_str(), alias.description.as_deref()))
+                .collect();
+            (
+                openai::render_models(&entries, wall_seconds(state.clock.as_ref())),
+                false,
+            )
+        }
+        ModelList::Availability => {
+            // Read the last observation. Computing a request's fleet view
+            // would record demand and plan work the caller did not request.
+            let fleet = state.fleet().map(|fleet| fleet.snapshot());
+            let now_ms = state.clock.now_millis();
+            let data = visible
+                .iter()
+                .map(|alias| {
+                    let status = config
+                        .snapshot
+                        .chat_discovery_targets(&context, alias)
+                        .into_iter()
+                        .map(|target| {
+                            model_target_availability(
+                                state.health.as_ref(),
+                                config.snapshot.fleet_placement.contains_key(&target.id),
+                                fleet.as_deref(),
+                                target,
+                                now_ms,
+                            )
+                        })
+                        .max()
+                        .unwrap_or(ModelAvailability::Unavailable);
+                    let mut item = Object::new();
+                    item.push("id", Value::from(alias.id.as_str()));
+                    item.push("status", Value::from(status.as_str()));
+                    Value::Object(item)
+                })
+                .collect();
+            let mut root = Object::new();
+            root.push("data", Value::Array(data));
+            (wire_json::to_string(&Value::Object(root)), true)
+        }
+    };
+    write_json_plain(writer, 200, &payload, no_store)?;
     Ok(Disposition::KeepAlive)
+}
+
+/// Ordered by how strongly one target can make the alias usable.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ModelAvailability {
+    Unavailable,
+    Unknown,
+    Reachable,
+}
+
+impl ModelAvailability {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+            Self::Reachable => "reachable",
+        }
+    }
+}
+
+fn model_target_availability(
+    health: &HealthRegistry,
+    fleet_managed: bool,
+    fleet: Option<&FleetSnapshot>,
+    target: &Target,
+    now_ms: u64,
+) -> ModelAvailability {
+    use ModelAvailability::{Reachable, Unavailable, Unknown};
+
+    if health.admin_state(&target.id).unwrap_or(target.admin_state) != AdminState::Enabled {
+        return Unavailable;
+    }
+    let breaker = health.observed_breaker_state(&target.id, now_ms);
+    let probe = health.probe_status(&target.id);
+    if breaker == BreakerState::Open
+        || probe.is_some_and(|probe| probe.state == ProbeState::Unreachable)
+    {
+        return Unavailable;
+    }
+
+    let positive_observation = if fleet_managed {
+        let Some((fleet, deployment)) = fleet.and_then(|fleet| {
+            fleet
+                .config
+                .deployment_for_target(&target.id)
+                .map(|deployment| (fleet, deployment))
+        }) else {
+            return Unknown;
+        };
+        if !fleet.digest_agreed {
+            return Unavailable;
+        }
+        let max_age_ms = fleet
+            .config
+            .host_of(deployment)
+            .and_then(|host| fleet.config.agents.get(&host.agent))
+            .map_or(30_000, |agent| agent.observation_max_age_ms);
+        if !fleet.belief_is_fresh(now_ms, max_age_ms) {
+            return Unknown;
+        }
+        if !fleet.state_of(&deployment.id).is_serving() {
+            return Unavailable;
+        }
+        true
+    } else {
+        probe.map_or_else(
+            || health.has_observed_success(&target.id, Operation::Chat),
+            |probe| probe.last_ok,
+        )
+    };
+
+    if positive_observation && breaker == BreakerState::Closed {
+        Reachable
+    } else {
+        Unknown
+    }
 }
 
 /// Liveness: is the process running and its event loop responsive.
@@ -1621,7 +1752,7 @@ fn list_models(
 /// consult configuration or providers — a liveness probe that fails on a
 /// provider outage causes the orchestrator to restart a healthy router.
 pub(crate) fn liveness(writer: &mut ClientWriter) -> io::Result<Disposition> {
-    write_json_plain(writer, 200, r#"{"status":"ok"}"#)?;
+    write_json_plain(writer, 200, r#"{"status":"ok"}"#, false)?;
     Ok(Disposition::KeepAlive)
 }
 
@@ -1652,7 +1783,7 @@ fn readiness(state: &RouterState, writer: &mut ClientWriter) -> io::Result<Dispo
         r#"{{"status":"{}"}}"#,
         if ready { "ready" } else { "not_ready" }
     );
-    write_json_plain(writer, if ready { 200 } else { 503 }, &payload)?;
+    write_json_plain(writer, if ready { 200 } else { 503 }, &payload, false)?;
     Ok(Disposition::KeepAlive)
 }
 
@@ -1879,9 +2010,21 @@ fn write_part(
     Ok(Disposition::KeepAlive)
 }
 
-fn write_json_plain(writer: &mut ClientWriter, status: u16, payload: &str) -> io::Result<()> {
+fn write_json_plain(
+    writer: &mut ClientWriter,
+    status: u16,
+    payload: &str,
+    no_store: bool,
+) -> io::Result<()> {
     let head = ResponseBuilder::new(status)
         .header("Content-Type", "application/json")
+        .and_then(|builder| {
+            if no_store {
+                builder.header("Cache-Control", "private, no-store")
+            } else {
+                Ok(builder)
+            }
+        })
         .and_then(|b| b.finish_with_length(payload.len()))
         .map_err(|_| io::Error::other("response head"))?;
     writer.write(&head)?;
@@ -1923,6 +2066,101 @@ mod tests {
         // A caller's shorter artifact-job patience still caps the allowance.
         let caller = Deadline::at(60_000);
         assert_eq!(request.limits.deadline.min(caller).as_millis(), 60_000);
+    }
+
+    #[test]
+    fn model_availability_reports_open_and_half_open_from_the_cached_breaker() {
+        use hypellm_core::health::BreakerConfig;
+        use hypellm_core::time::TestClock;
+        let config = hypellm_config::load(&crate::testing::default_config_text(8000), 1).unwrap();
+        let target = config.snapshot.targets.values().next().unwrap();
+        let clock = Arc::new(TestClock::new());
+        let breaker_config = BreakerConfig {
+            min_samples: 1,
+            ..BreakerConfig::DEFAULT
+        };
+        let health = HealthRegistry::new(clock, breaker_config);
+        let observation = health.entry(&target.id, Operation::Chat);
+        health.record_probe(&target.id, true);
+        observation.breaker.record(false, 0);
+
+        assert_eq!(
+            model_target_availability(&health, false, None, target, 0).as_str(),
+            "unavailable"
+        );
+        assert_eq!(
+            model_target_availability(
+                &health,
+                false,
+                None,
+                target,
+                breaker_config.base_cooldown_millis
+            )
+            .as_str(),
+            "unknown"
+        );
+        // Discovery did not apply the half-open transition or take its slot.
+        assert_eq!(observation.breaker.state(0), BreakerState::Open);
+        assert!(
+            observation
+                .breaker
+                .admit(breaker_config.base_cooldown_millis)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn model_availability_uses_fresh_serving_fleet_evidence() {
+        use hypellm_core::health::BreakerConfig;
+        use hypellm_core::time::TestClock;
+        use hypellm_fleet::state::{DeploymentObservation, ObservedState};
+        let text = crate::testing::default_config_text(8000)
+            + "\
+fleet_agent id=local socket=\"/run/hypellm/fleet.sock\"
+host id=spark agent=local arch=aarch64
+accelerator id=spark-gpu0 host=spark kind=cuda memory_bytes=100000000000
+deployment id=test target=local:model accelerator=spark-gpu0 memory_bytes=1000\n";
+        let config = hypellm_config::load(&text, 1).unwrap();
+        let target = config.snapshot.targets.values().next().unwrap();
+        let deployment = config
+            .fleet
+            .deployment_for_target(&target.id)
+            .unwrap()
+            .id
+            .clone();
+        let mut fleet = FleetSnapshot {
+            config: config.fleet,
+            ..FleetSnapshot::empty()
+        };
+        let health = HealthRegistry::new(Arc::new(TestClock::new()), BreakerConfig::DEFAULT);
+        assert_eq!(
+            model_target_availability(&health, true, Some(&fleet), target, 0).as_str(),
+            "unknown"
+        );
+
+        fleet.observed = true;
+        assert_eq!(
+            model_target_availability(&health, true, Some(&fleet), target, 0).as_str(),
+            "unavailable"
+        );
+        fleet.inventory.deployments.insert(
+            deployment.clone(),
+            DeploymentObservation {
+                deployment,
+                state: ObservedState::Ready,
+                observed_memory_bytes: 1_000,
+                state_age_ms: 0,
+                inflight: 0,
+            },
+        );
+        assert_eq!(
+            model_target_availability(&health, true, Some(&fleet), target, 0).as_str(),
+            "reachable"
+        );
+        assert_eq!(
+            model_target_availability(&health, true, Some(&fleet), target, 60_001).as_str(),
+            "unknown"
+        );
     }
 
     /// A configuration with two groups in one tenant and a third in another,
@@ -2012,6 +2250,7 @@ group id=engineering-other tenant=other members=svc:test
             "/v1/responses",
             "/v1/embeddings",
             "/v1/models",
+            "/v1/model-availability",
             "/v1/messages",
             "/health/live",
             "/health/ready",

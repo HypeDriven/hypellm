@@ -250,6 +250,12 @@ every endpoint.</p>
 <td>Aliases this key may use</td>
 </tr>
 <tr>
+<td><code>GET</code></td>
+<td><code>/v1/model-availability</code></td>
+<td><code>models</code> or <code>inference</code></td>
+<td>Cached chat availability of those aliases</td>
+</tr>
+<tr>
 <td><code>POST</code></td>
 <td><code>/v1/chat/completions</code></td>
 <td><code>inference</code></td>
@@ -316,6 +322,22 @@ is <code>404</code>, including <code>/v1/chat/completions/</code>.</p>
 </code></pre>
 <p>This lists what <em>this key's tenant and permissions</em> allow, not everything
 configured. An alias missing here is a policy fact, not a bug.</p>
+<p>Use the same credential with <code>GET /v1/model-availability</code> for
+cached chat availability of the same aliases. The response contains only
+alias IDs and their status.</p>
+<pre><code class="language-json">{"data":[{"id":"chat-standard","status":"reachable"}]}
+</code></pre>
+<ul>
+<li><code>reachable</code> means an eligible target was observed serving or
+reachable and has no cached health gate blocking it.</li>
+<li><code>unavailable</code> means all eligible targets are currently known
+to be blocked or not serving, or the caller's policy leaves no chat target.</li>
+<li><code>unknown</code> means there is no reachable target with confirmed
+evidence, and at least one eligible target lacks conclusive evidence.</li>
+</ul>
+<p>Reading this endpoint makes no upstream requests and starts no models.
+The status does not reserve capacity or predict whether a particular request
+will meet its capability, size, or budget requirements.</p>
 <p>Which one to send:</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead>
