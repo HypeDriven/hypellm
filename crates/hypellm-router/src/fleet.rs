@@ -2961,11 +2961,11 @@ impl<'a> FleetAwareLiveState<'a> {
 
     /// Prefer the target that last served this request's conversation.
     ///
-    /// Scored as [`ScoreTerms::CONVERSATION_SLICE`] of the affinity term,
-    /// which policy reads only after every eligibility filter and which the
-    /// warmth ladder's step exceeds — so it breaks a tie between equally
-    /// suitable targets and can neither create eligibility nor promote a
-    /// colder target.
+    /// Scored as [`ScoreTerms::CONVERSATION_SLICE`] of the affinity term, and
+    /// beyond that put ahead of its equally preferred, equally warm peers
+    /// while it has a free slot (`policy::conversation_first`). Policy reads
+    /// both only after every eligibility filter, so it can neither create
+    /// eligibility nor promote a colder target.
     ///
     /// [`ScoreTerms::CONVERSATION_SLICE`]: hypellm_core::decision::ScoreTerms::CONVERSATION_SLICE
     #[must_use]
@@ -3001,6 +3001,9 @@ impl hypellm_core::policy::LiveState for FleetAwareLiveState<'_> {
     }
     fn has_capacity(&self, target: &TargetId) -> bool {
         self.health.has_capacity(target)
+    }
+    fn is_conversation_target(&self, target: &TargetId) -> bool {
+        self.conversation == Some(target)
     }
     fn slots_full(&self, target: &TargetId) -> bool {
         // A free slot with a line in front of it is not free to an arrival.

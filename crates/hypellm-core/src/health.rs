@@ -397,6 +397,16 @@ impl Breaker {
         inner.state
     }
 
+    /// Current state for discovery, without transitioning the breaker.
+    fn observed_state(&self, now_ms: u64) -> BreakerState {
+        let inner = self.lock();
+        if inner.state == BreakerState::Open && now_ms >= inner.open_until_ms {
+            BreakerState::HalfOpen
+        } else {
+            inner.state
+        }
+    }
+
     /// How much of a target's preference has been restored since its breaker
     /// closed, as a fraction in thousandths.
     ///
@@ -981,6 +991,39 @@ impl HealthRegistry {
         self.probe_status(target)
             .and_then(|status| status.restored_at_ms)
             .map_or(1000, |since| ramp_permille(since, now_ms))
+    }
+
+    /// The strongest circuit restriction for a target, across operation classes
+    /// as in routing. This observation neither creates entries nor reserves a
+    /// half-open probe.
+    #[must_use]
+    pub fn observed_breaker_state(&self, target: &TargetId, now_ms: u64) -> BreakerState {
+        let Ok(map) = self.entries.read() else {
+            return BreakerState::HalfOpen;
+        };
+        let mut most_restrictive = BreakerState::Closed;
+        for (_, health) in map.iter().filter(|(key, _)| key.target == *target) {
+            match health.breaker.observed_state(now_ms) {
+                BreakerState::Open => return BreakerState::Open,
+                BreakerState::HalfOpen => most_restrictive = BreakerState::HalfOpen,
+                BreakerState::Closed => {}
+            }
+        }
+        most_restrictive
+    }
+
+    /// Whether a successful exchange has supplied timing evidence for this operation.
+    /// An absent entry stays absent.
+    #[must_use]
+    pub fn has_observed_success(&self, target: &TargetId, operation: Operation) -> bool {
+        let key = HealthKey {
+            target: target.clone(),
+            operation,
+        };
+        self.entries.read().is_ok_and(|map| {
+            map.get(&key)
+                .is_some_and(|health| health.first_byte_ewma.value().is_some())
+        })
     }
 
     /// Whether any operation class for this target has an open circuit.

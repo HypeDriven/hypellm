@@ -177,6 +177,17 @@ fn a_caller_kept_off_every_slave_is_told_the_model_does_not_exist() {
     assert!(!models.contains("\"coder\""), "{models}");
     let (_, models) = harness.send(&harness.other_key, "GET", "/v1/models", "");
     assert!(models.contains("\"coder\""), "{models}");
+    let (status, availability) = harness.send(&key, "GET", "/v1/model-availability", "");
+    assert_eq!(status, 200);
+    assert!(availability.contains(r#"{"data":[]}"#), "{availability}");
+    let (status, availability) =
+        harness.send(&harness.other_key, "GET", "/v1/model-availability", "");
+    assert_eq!(status, 200);
+    assert!(
+        availability.contains(r#"{"data":[{"id":"coder","status":"unknown"}]}"#),
+        "{availability}"
+    );
+    assert_eq!(harness.upstream.served(), served_before);
 }
 
 #[test]
