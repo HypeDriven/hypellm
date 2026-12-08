@@ -530,7 +530,7 @@ its own numbers uncalibrated — SemIf does — they are a ranking signal, not a
 confidence. <code>hypellm.scored_documents</code> says how many candidates came back
 scored, so a short answer is visible rather than looking complete.</p>
 <p><strong>Limits.</strong> A request carries at most 1,024 candidates; each target declares its
-own narrower bound, and a SemIf scorer takes 2 to 16. Asking for more is a <code>400</code>
+own narrower bound: a SemIf scorer takes 2 to 16, a <code>systemone</code> scorer 2 to 255. Asking for more is a <code>400</code>
 before anything is sent upstream.</p>
 <h3 id="counting-tokens">Counting tokens</h3>
 <p><code>POST /v1/tokenize</code> takes a request body of the same shape and returns a count

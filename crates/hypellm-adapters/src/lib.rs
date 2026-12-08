@@ -22,6 +22,7 @@
 //! | Moonshot / Kimi | [`openai::OpenAiAdapter`] | as above; "no assumptions from model name" |
 //! | Generic OpenAI | [`openai::OpenAiAdapter`] | opt-in only, see `hypellm-config` |
 //! | SemIf | [`semif::SemIfAdapter`] | `POST /score`; rerank only, never streams |
+//! | systemone | [`systemone::SystemOneAdapter`] | `POST /v1/systemone` (Kev, Clef-flash, d3, decider-2b); rerank only |
 //! | Job shim | [`job::JobAdapter`] | submit, poll, fetch parts; serves `/v1/jobs` only |
 
 #![forbid(unsafe_code)]
@@ -53,6 +54,7 @@ pub mod contract;
 pub mod job;
 pub mod openai;
 pub mod semif;
+pub mod systemone;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod testing;
 
@@ -64,6 +66,7 @@ pub use contract::{
 pub use job::{JobAdapter, JobFamilyAdapter};
 pub use openai::OpenAiAdapter;
 pub use semif::SemIfAdapter;
+pub use systemone::SystemOneAdapter;
 
 use hypellm_core::target::ProviderFamily;
 
@@ -74,6 +77,7 @@ static MOONSHOT: OpenAiAdapter = OpenAiAdapter::new(ProviderFamily::Moonshot);
 static GENERIC: OpenAiAdapter = OpenAiAdapter::new(ProviderFamily::GenericOpenAi);
 static ANTHROPIC: AnthropicAdapter = AnthropicAdapter;
 static SEMIF: SemIfAdapter = SemIfAdapter;
+static SYSTEMONE: SystemOneAdapter = SystemOneAdapter;
 static JOB: JobFamilyAdapter = JobFamilyAdapter;
 
 /// The adapter for a provider family.
@@ -90,6 +94,7 @@ pub fn adapter_for(family: ProviderFamily) -> &'static dyn Adapter {
         ProviderFamily::Moonshot => &MOONSHOT,
         ProviderFamily::GenericOpenAi => &GENERIC,
         ProviderFamily::SemIf => &SEMIF,
+        ProviderFamily::SystemOne => &SYSTEMONE,
         ProviderFamily::Job => &JOB,
     }
 }
@@ -267,7 +272,7 @@ mod tests {
                 continue;
             }
             let (mut request, mut capabilities) = match family {
-                ProviderFamily::SemIf => (
+                ProviderFamily::SemIf | ProviderFamily::SystemOne => (
                     crate::testing::rerank_request_fixture(),
                     crate::testing::rerank_capabilities(),
                 ),

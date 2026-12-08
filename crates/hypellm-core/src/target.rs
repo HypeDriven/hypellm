@@ -184,6 +184,10 @@ pub enum ProviderFamily {
     /// [`Operation::Rerank`] and no other operation
     /// (`crates/hypellm-adapters/src/semif.rs`).
     SemIf,
+    /// A typed-decision scorer serving `POST /v1/systemone` (Kev, Clef-flash,
+    /// vLLM-SR d3, decider-2b). Rerank only, like SemIf
+    /// (`crates/hypellm-adapters/src/systemone.rs`).
+    SystemOne,
 }
 
 impl ProviderFamily {
@@ -198,6 +202,7 @@ impl ProviderFamily {
             Self::Moonshot => "moonshot",
             Self::GenericOpenAi => "generic_openai",
             Self::SemIf => "semif",
+            Self::SystemOne => "systemone",
             Self::Job => "job",
         }
     }
@@ -213,6 +218,7 @@ impl ProviderFamily {
             "moonshot" | "kimi" => Self::Moonshot,
             "generic_openai" => Self::GenericOpenAi,
             "semif" => Self::SemIf,
+            "systemone" => Self::SystemOne,
             "job" => Self::Job,
             _ => return None,
         })
@@ -235,6 +241,7 @@ impl ProviderFamily {
             Self::Moonshot,
             Self::GenericOpenAi,
             Self::SemIf,
+            Self::SystemOne,
             Self::Job,
         ]
     }

@@ -80,7 +80,7 @@ impl SemIfAdapter {
     /// The rerank dialect puts the criterion in the last message and the
     /// evidence in the first, which are the same message when the caller sent
     /// no separate context.
-    fn evidence_and_criterion(request: &CanonicalRequest) -> Option<(String, String)> {
+    pub(crate) fn evidence_and_criterion(request: &CanonicalRequest) -> Option<(String, String)> {
         let first = request.messages.first()?;
         let last = request.messages.last()?;
         // `as_text` is `None` for a message carrying an image or a document
@@ -355,7 +355,7 @@ impl Adapter for SemIfAdapter {
     }
 }
 
-fn protocol_violation(what: &str) -> ErrorClassification {
+pub(crate) fn protocol_violation(what: &str) -> ErrorClassification {
     ErrorClassification {
         class: UpstreamErrorClass::ProtocolViolation,
         provider_code: Some(sanitize_provider_code(what)),
@@ -386,7 +386,7 @@ fn native_model(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-const fn safe_detail_for(status: u16) -> &'static str {
+pub(crate) const fn safe_detail_for(status: u16) -> &'static str {
     match status {
         400 | 422 => "the scorer rejected the request as invalid",
         404 => "the scorer does not serve this endpoint",
@@ -410,7 +410,7 @@ const fn safe_detail_for(status: u16) -> &'static str {
     clippy::cast_possible_truncation,
     reason = "no checked f64 -> f32 exists; the cast is total and the narrowing is the canonical type's declared precision"
 )]
-fn narrow_score(score: f64) -> f32 {
+pub(crate) fn narrow_score(score: f64) -> f32 {
     score as f32
 }
 

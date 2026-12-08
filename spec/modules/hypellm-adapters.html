@@ -172,7 +172,7 @@ the client's schema.</li>
 (specification 7, Moonshot row). <code>validate</code> reads only the target's declared
 <code>Capabilities</code>; the five OpenAI-compatible families share one encoder and
 differ solely in what their targets declare.</li>
-<li><strong>No prompt authorship.</strong> <code>semif.rs</code> maps a rerank request onto a scorer that
+<li><strong>No prompt authorship.</strong> <code>semif.rs</code> and <code>systemone.rs</code> each map a rerank request onto a scorer that
 requires both an evidence and a criterion field. Where the caller supplied one
 string, it is sent as both rather than padded with text the adapter composed:
 an adapter that wrote &quot;which option best answers the question?&quot; would be
@@ -342,6 +342,11 @@ a check on the result, not a cap on the work.</p>
 <td><code>semif::decode_response</code>; anything else is a <code>ProtocolViolation</code></td>
 </tr>
 <tr>
+<td>Candidates in one <code>systemone</code> request, and scores decoded from its reply</td>
+<td>2 to 255 sent; at most 255 read, from exactly one <code>choice</code> answer, each option name a decimal position the adapter sent, spelled as sent</td>
+<td><code>systemone::MIN_OPTIONS</code>/<code>MAX_OPTIONS</code> (Kev's documented bound); <code>systemone::decode_response</code>, anything else a <code>ProtocolViolation</code></td>
+</tr>
+<tr>
 <td>A job shim's control reply (status, accepted, health, cancelled)</td>
 <td>16 KiB input, depth 4, 1 KiB per string, 64 items</td>
 <td><code>job::REPLY_LIMITS</code>; a status, error or media type outside its set is a <code>ProtocolViolation</code></td>
@@ -432,7 +437,7 @@ sent.</p>
 </tr>
 <tr>
 <td><code>a_mutated_scorer_reply_never_yields_a_misattributed_score</code></td>
-<td>Every score a mutated SemIf reply produces carries an index this adapter could have sent: unique, in range, finite. The defect it guards is one <code>unwrap_or(0)</code></td>
+<td>Every score a mutated SemIf or <code>systemone</code> reply produces carries an index that adapter could have sent: unique, in range, finite. The defect it guards is one <code>unwrap_or(0)</code></td>
 </tr>
 <tr>
 <td><code>a_provider_job_id_with_a_path_separator_never_reaches_a_request_path</code></td>
