@@ -791,6 +791,12 @@ filter. <code>conversation_affinity::ConversationAffinity</code> is the table be
 activation epoch and nothing from the request. It holds no clock and no
 configuration — time and <code>AffinityLimits</code> are passed in, so a reload applies on the
 next observation.</li>
+<li><code>LiveState::is_conversation_target</code> (default <code>false</code>) marks the target that
+served the request's conversation last. After scoring, <code>policy::conversation_first</code>
+moves it ahead of the candidates it ties with on pin standing, rank, weight, cost, locality
+and warmth, unless <code>LiveState::slots_full</code> says it would wait. A prefill of a long
+prompt costs more than the load difference the queue term measures, which as a 4,000-point
+bonus it lost to a single request in flight on its twin.</li>
 <li><code>LiveState::probe_unreachable</code> (default <code>false</code>) is the liveness probe's
 eligibility filter, reported as <code>ExclusionReason::ProbeUnreachable</code>. In
 <code>HealthRegistry</code> it is backed by <code>record_probe</code>, <code>probe_status</code> and

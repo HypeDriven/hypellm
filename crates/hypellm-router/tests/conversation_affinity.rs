@@ -6,6 +6,8 @@
 //!
 //! - a conversation returns to the target that last served it, on request
 //!   identifiers whose tie-break alone would have spread it;
+//! - and stays there while that target has a free slot, however much busier
+//!   it is than its twin, because a prefill costs more than a slot's wait;
 //! - affinity is a score, not a pin — a target whose breaker is open is not
 //!   chosen, and the conversation follows the target that served it instead;
 //! - an observation from before the target was started again is discarded;
@@ -170,6 +172,33 @@ fn a_conversation_returns_to_the_target_that_served_it() {
         .map(|rid| serve(&f.router, rid, Some(&format!("c{rid}"))))
         .collect();
     assert_eq!(spread.len(), 2, "distinct conversations still spread");
+}
+
+#[test]
+fn a_conversation_stays_on_a_busier_target_while_it_has_a_free_slot() {
+    let f = fixture("");
+    let first = serve(&f.router, 1, Some("conv-1"));
+    let state = &f.router.state;
+    // Half its slots busy, its twin idle: the load difference alone is worth
+    // several times the conversation's score bonus.
+    let health = state.health.entry(&first, Operation::Chat);
+    for _ in 0..4 {
+        health.enter();
+    }
+    let one_offs: BTreeSet<TargetId> = (200..200 + TURNS)
+        .map(|rid| serve(&f.router, rid, None))
+        .collect();
+    assert_eq!(
+        one_offs,
+        BTreeSet::from([other(&first)]),
+        "the fixture must send unaffiliated requests to the idle twin"
+    );
+    for rid in 300..300 + TURNS {
+        assert_eq!(serve(&f.router, rid, Some("conv-1")), first, "turn {rid}");
+    }
+    for _ in 0..4 {
+        health.exit();
+    }
 }
 
 #[test]

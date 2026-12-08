@@ -244,6 +244,19 @@ pub trait LiveState {
         false
     }
 
+    /// Whether this target served the request's conversation last.
+    ///
+    /// Such a target probably still holds the conversation's prompt prefix in
+    /// its cache, and a 50k-token prefill costs far more than the load
+    /// difference the queue term measures. So a warm conversation target with
+    /// a free slot goes ahead of its equals regardless of load; see
+    /// `policy::conversation_first`. `false`, the default, leaves the order to
+    /// the score.
+    fn is_conversation_target(&self, target: &TargetId) -> bool {
+        let _ = target;
+        false
+    }
+
     /// An operator-set administrative state that overrides the configured one.
     ///
     /// Specification 13 makes drain, maintenance, and quarantine operational
@@ -693,6 +706,7 @@ impl PolicySnapshot {
         // cost terms, and the pin is never tried at all.
         candidates.sort_by(|a, b| a.ordering_key().cmp(&b.ordering_key()));
         free_slots_first(&mut candidates);
+        conversation_first(&mut candidates);
         exclusions.sort_by(|a, b| a.target.cmp(&b.target).then_with(|| a.reason.cmp(&b.reason)));
 
         RouteOutcome {
@@ -1068,6 +1082,7 @@ impl PolicySnapshot {
             pin_rank,
             residency,
             slots_full: live.slots_full(&target.id),
+            conversation: live.is_conversation_target(&target.id),
         }
     }
 }
@@ -1109,6 +1124,75 @@ fn free_slots_first(candidates: &mut [Candidate]) {
                 *place = candidate.clone();
             }
         }
+    }
+}
+
+/// Put the target that served the conversation last ahead of its equals,
+/// unless every one of its slots is taken.
+///
+/// Its cache probably still holds the conversation's prompt prefix, so the
+/// next turn there skips a prefill that, at harness prompt sizes, takes tens
+/// of seconds — far more than the load difference the queue term measures.
+/// As a score bonus it lost to a single extra request in flight on its twin,
+/// and under steady load conversations moved on almost every turn.
+///
+/// Equal means what [`free_slots_first`] means — pin standing, rank, weight,
+/// cost and locality — and also equally warm: it reorders only places its
+/// equals already hold, so it can neither outrank anything an operator
+/// declared nor promote a colder target. A full conversation target is left
+/// where the score and `free_slots_first` put it, so the turn moves rather
+/// than waits.
+fn conversation_first(candidates: &mut [Candidate]) {
+    let Some(chosen) = candidates
+        .iter()
+        .position(|c| c.conversation && !c.slots_full)
+    else {
+        return;
+    };
+    let Some(target) = candidates.get(chosen).cloned() else {
+        return;
+    };
+    if target.residency == ResidencyClass::Activating || target.residency.requires_activation() {
+        return;
+    }
+    let key = |c: &Candidate| {
+        let t = &c.terms;
+        (
+            c.pin_rank,
+            t.priority_rank,
+            t.policy_weight,
+            t.cost,
+            t.locality,
+            c.residency.warmth_bonus(),
+        )
+    };
+    let group = key(&target);
+    let Some(first) = candidates.iter().position(|c| {
+        key(c) == group
+            && c.residency != ResidencyClass::Activating
+            && !c.residency.requires_activation()
+    }) else {
+        return;
+    };
+    // Its equals keep their relative order; each steps down into the place
+    // the next one held, and the conversation target takes the first.
+    let places: Vec<usize> = (first..chosen)
+        .filter(|i| {
+            candidates.get(*i).is_some_and(|c| {
+                key(c) == group
+                    && c.residency != ResidencyClass::Activating
+                    && !c.residency.requires_activation()
+            })
+        })
+        .collect();
+    let mut carried = target;
+    for index in places {
+        if let Some(place) = candidates.get_mut(index) {
+            carried = core::mem::replace(place, carried);
+        }
+    }
+    if let Some(place) = candidates.get_mut(chosen) {
+        *place = carried;
     }
 }
 
@@ -2689,12 +2773,15 @@ mod tests {
     }
 
     /// `full` has no free slot; `cold` would have to be started. `slow` is
-    /// penalised as far as the latency term goes.
+    /// penalised as far as the latency term goes, `busy` as far as the queue
+    /// term goes; `conversation` served the request's conversation last.
     #[derive(Debug, Default)]
     struct Slots {
         full: Vec<&'static str>,
         cold: Vec<&'static str>,
         slow: Vec<&'static str>,
+        busy: Vec<&'static str>,
+        conversation: Option<&'static str>,
     }
     impl LiveState for Slots {
         fn circuit_open(&self, _t: &TargetId) -> bool {
@@ -2706,17 +2793,29 @@ mod tests {
         fn latency_penalty(&self, t: &TargetId) -> i64 {
             if self.slow.contains(&t.as_str()) { -50_000 } else { 0 }
         }
-        fn queue_penalty(&self, _t: &TargetId) -> i64 {
-            0
+        fn queue_penalty(&self, t: &TargetId) -> i64 {
+            if self.busy.contains(&t.as_str()) {
+                -50_000
+            } else {
+                0
+            }
         }
-        fn affinity_bonus(&self, _t: &TargetId) -> i64 {
-            0
+        fn affinity_bonus(&self, t: &TargetId) -> i64 {
+            // What the router's wrapper adds for the conversation target.
+            if self.is_conversation_target(t) {
+                ScoreTerms::CONVERSATION_SLICE
+            } else {
+                0
+            }
         }
         fn has_capacity(&self, _t: &TargetId) -> bool {
             true
         }
         fn slots_full(&self, t: &TargetId) -> bool {
             self.full.contains(&t.as_str())
+        }
+        fn is_conversation_target(&self, t: &TargetId) -> bool {
+            self.conversation == Some(t.as_str())
         }
         fn residency_class(&self, t: &TargetId) -> ResidencyClass {
             if self.cold.contains(&t.as_str()) {
@@ -2781,6 +2880,94 @@ mod tests {
             ..Slots::default()
         };
         assert_eq!(twins(&live)[0], "local:qwen");
+    }
+
+    #[test]
+    fn a_conversation_stays_on_its_target_while_it_has_a_free_slot() {
+        // The conversation's target is as loaded as the queue term can say
+        // and its twin idle, so the score alone moves the turn.
+        let live = Slots {
+            busy: vec!["local:twin"],
+            ..Slots::default()
+        };
+        assert_eq!(
+            twins(&live)[0],
+            "local:qwen",
+            "the fixture must prefer the idle twin"
+        );
+        let live = Slots {
+            conversation: Some("local:twin"),
+            ..live
+        };
+        assert_eq!(
+            twins(&live),
+            ["local:twin", "local:qwen", "anthropic:claude"]
+        );
+    }
+
+    #[test]
+    fn a_full_conversation_target_gives_the_turn_to_a_free_equal() {
+        let live = Slots {
+            busy: vec!["local:twin"],
+            full: vec!["local:twin"],
+            conversation: Some("local:twin"),
+            ..Slots::default()
+        };
+        assert_eq!(twins(&live)[0], "local:qwen");
+    }
+
+    #[test]
+    fn a_conversation_does_not_promote_a_cold_or_dearer_target() {
+        let live = Slots {
+            cold: vec!["local:twin"],
+            conversation: Some("local:twin"),
+            ..Slots::default()
+        };
+        assert_eq!(
+            twins(&live)[0],
+            "local:qwen",
+            "a cold target is not started for a conversation"
+        );
+        let live = Slots {
+            conversation: Some("anthropic:claude"),
+            ..Slots::default()
+        };
+        assert_eq!(
+            twins(&live)[2],
+            "anthropic:claude",
+            "a dearer remote stays behind the locals"
+        );
+    }
+
+    #[test]
+    fn a_conversation_does_not_overrule_the_operators_ranking() {
+        let mut s = snapshot_with_open_binding();
+        s.targets.insert(
+            tid("local:twin"),
+            target("local:twin", "local", true, 65_536, 0),
+        );
+        s.allowlisted_targets.insert(tid("local:twin"));
+        s.aliases
+            .get_mut(&aid("code-premium"))
+            .unwrap()
+            .permitted_targets = vec![tid("local:qwen"), tid("local:twin")];
+        for binding in &mut s.bindings {
+            binding.preferences = ["local:qwen", "local:twin"]
+                .iter()
+                .zip(0u16..)
+                .map(|(t, rank)| TargetPreference {
+                    selector: TargetSelector::Exact(tid(t)),
+                    rank,
+                    weight: 0,
+                })
+                .collect();
+        }
+        let live = Slots {
+            conversation: Some("local:twin"),
+            ..Slots::default()
+        };
+        let outcome = route_with(&s, &request("code-premium"), &live);
+        assert_eq!(outcome.candidates[0].target.as_str(), "local:qwen");
     }
 
     #[test]

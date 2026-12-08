@@ -577,6 +577,10 @@ pub struct Candidate {
     /// target meant waiting. Puts it behind an equally preferred warm target
     /// with a free one; see `policy::free_slots_first`.
     pub slots_full: bool,
+    /// Whether this target served the request's conversation last. Puts it
+    /// ahead of equally preferred, equally warm targets while it has a free
+    /// slot; see `policy::conversation_first`.
+    pub conversation: bool,
 }
 
 impl Candidate {
@@ -1026,6 +1030,7 @@ mod tests {
                 pin_rank: Candidate::PIN_TARGET,
                 residency: ResidencyClass::Unmanaged,
                 slots_full: false,
+                conversation: false,
             }],
             exclusions: vec![
                 Exclusion {
