@@ -85,6 +85,14 @@ impl Adapter for AnthropicAdapter {
             )
             .with_param("tools"));
         }
+        // The Messages API has neither field, whatever the target declares.
+        if request.requires_logprobs() {
+            return Err(ValidationFailure::new(
+                "logprobs_unsupported",
+                "the selected model does not return logprobs or accept logit_bias",
+            )
+            .with_param("logprobs"));
+        }
         if !capabilities.supports_modalities(&request.required_modalities()) {
             return Err(ValidationFailure::new(
                 "modality_unsupported",
@@ -1154,6 +1162,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.code, "response_format_unsupported");
         assert_eq!(failure.param, Some("response_format"));
+    }
+
+    #[test]
+    fn logprobs_are_refused_even_on_a_target_declaring_them() {
+        // The Messages API has no field to carry them in.
+        let mut target = anthropic_target_fixture();
+        target.capabilities.logprobs = true;
+        let mut request = request_fixture();
+        request.sampling.token_controls.logit_bias = vec![(32, 100.0)];
+        let failure = AnthropicAdapter
+            .validate(&request, &target.capabilities)
+            .unwrap_err();
+        assert_eq!(failure.code, "logprobs_unsupported");
     }
 
     #[test]

@@ -16,10 +16,11 @@
 use hypellm_core::canonical::{
     CanonicalRequest, ClientProtocol, ContentPart, CostClass, DocumentSource, DocumentType,
     ImageSource, Message, Operation, QualityClass, ReasoningEffort, RequestLimits, Residency,
-    ResponseFormat, Role, RoutingHints, LlamaCppSamplers, Sampling, StreamOptions, ToolCall, ToolChoice, ToolDef,
+    ResponseFormat, Role, RoutingHints, LlamaCppSamplers, Sampling, StreamOptions, TokenControls, ToolCall, ToolChoice,
+    ToolDef,
 };
 use hypellm_core::error::{ErrorCode, RouterError};
-use hypellm_core::event::{CanonicalEvent, FinishReason, ResponseAccumulator};
+use hypellm_core::event::{CanonicalEvent, FinishReason, ResponseAccumulator, TokenLogprob};
 use hypellm_core::ids::{AliasId, PrincipalId, RequestId, TenantId};
 use hypellm_core::time::Deadline;
 use wire_json::{Limits, Object, Value, parse, to_string};
@@ -207,6 +208,14 @@ pub fn parse_responses_request(
     }
 
     let sampling = parse_sampling(&value)?;
+    // Not carried on this dialect: a request that asks is refused, not ignored,
+    // and with this error even when the value would fail Chat's own checks.
+    if parse_token_controls(&value).map_or(true, |controls| controls.is_set()) {
+        return Err(RouterError::invalid_request(
+            "'logprobs', 'top_logprobs' and 'logit_bias' are served on /v1/chat/completions only",
+        )
+        .with_param("logprobs"));
+    }
 
     let max_output_tokens = value
         .opt_field_i64("max_output_tokens")
@@ -358,7 +367,10 @@ fn build_request(
         }
     }
 
-    let sampling = parse_sampling(value)?;
+    let sampling = Sampling {
+        token_controls: parse_token_controls(value)?,
+        ..parse_sampling(value)?
+    };
 
     // Both spellings are accepted: `max_tokens` is the older field and
     // `max_completion_tokens` the newer one. Harnesses in the field send both.
@@ -428,6 +440,8 @@ fn parse_sampling(value: &Value) -> Result<Sampling, RouterError> {
         stop: parse_stop(value)?,
         enable_thinking: parse_enable_thinking(value)?,
         llamacpp: parse_llamacpp_samplers(value)?,
+        // Chat Completions only: see `parse_token_controls`.
+        token_controls: TokenControls::default(),
     };
     if let Err(param) = sampling.validate() {
         return Err(
@@ -435,6 +449,50 @@ fn parse_sampling(value: &Value) -> Result<Sampling, RouterError> {
         );
     }
     Ok(sampling)
+}
+
+/// `logprobs`, `top_logprobs` and `logit_bias`, which only Chat Completions
+/// reads. `logit_bias` maps token ids, as decimal strings, to a bias.
+fn parse_token_controls(value: &Value) -> Result<TokenControls, RouterError> {
+    let invalid = |param: &str, message: &str| RouterError::invalid_request(message).with_param(param);
+    let top_logprobs = match value.opt_field_i64("top_logprobs").map_err(type_error)? {
+        None => None,
+        Some(n) => Some(u8::try_from(n).map_err(|_| invalid("top_logprobs", "'top_logprobs' is out of range"))?),
+    };
+    let logit_bias = match value.opt_field_object("logit_bias").map_err(type_error)? {
+        None => Vec::new(),
+        Some(entries) if entries.len() > TokenControls::MAX_LOGIT_BIAS => {
+            return Err(invalid("logit_bias", "'logit_bias' names too many token ids"));
+        }
+        Some(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, bias) in entries.iter() {
+                let id = key.parse::<u32>().ok().filter(|_| key.bytes().all(|b| b.is_ascii_digit()));
+                let (Some(id), Some(bias)) = (id, bias.as_f64()) else {
+                    return Err(invalid("logit_bias", "'logit_bias' must map token ids to numbers"));
+                };
+                out.push((id, bias));
+            }
+            out.sort_by_key(|(id, _)| *id);
+            // "7" and "007" are one token.
+            if out.windows(2).any(|w| matches!(w, [a, b] if a.0 == b.0)) {
+                return Err(invalid("logit_bias", "'logit_bias' names a token id twice"));
+            }
+            out
+        }
+    };
+    let logprobs = value.opt_field_bool("logprobs").map_err(type_error)?.unwrap_or(false);
+    let controls = TokenControls {
+        logprobs,
+        // `top_logprobs: 0` without `logprobs` asks for nothing, so it must
+        // not narrow routing.
+        top_logprobs: top_logprobs.filter(|n| *n > 0 || logprobs),
+        logit_bias,
+    };
+    controls
+        .validate()
+        .map_err(|param| invalid(param, "a sampling parameter is out of range"))?;
+    Ok(controls)
 }
 
 /// llama.cpp's repetition and DRY samplers, under llama.cpp's own names.
@@ -1259,6 +1317,9 @@ pub fn render_chat_response(
     let mut choice = Object::new();
     choice.push("index", Value::from(0i64));
     choice.push("message", Value::Object(message));
+    if request.sampling.token_controls.logprobs {
+        choice.push("logprobs", render_logprobs(&accumulator.logprobs));
+    }
     choice.push(
         "finish_reason",
         Value::from(
@@ -1348,6 +1409,31 @@ fn render_metadata(native_model: Option<&str>, upstream_id: Option<&str>) -> Val
     Value::Object(object)
 }
 
+/// `choices[].logprobs` in the Chat Completions shape: `{"content": [...]}`.
+fn render_logprobs(tokens: &[TokenLogprob]) -> Value {
+    fn entry(token: &TokenLogprob, with_top: bool) -> Value {
+        let mut object = Object::new();
+        object.push("token", Value::from(token.token.as_str()));
+        object.push("logprob", Value::from(token.logprob));
+        object.push(
+            "bytes",
+            token.bytes.as_ref().map_or(Value::Null, |bytes| {
+                Value::Array(bytes.iter().map(|b| Value::from(u64::from(*b))).collect())
+            }),
+        );
+        if with_top {
+            object.push(
+                "top_logprobs",
+                Value::Array(token.top_logprobs.iter().map(|t| entry(t, false)).collect()),
+            );
+        }
+        Value::Object(object)
+    }
+    let mut object = Object::new();
+    object.push("content", Value::Array(tokens.iter().map(|t| entry(t, true)).collect()));
+    Value::Object(object)
+}
+
 /// Render one streaming chunk for a canonical event.
 ///
 /// Returns `None` for an event with no representation in this protocol.
@@ -1360,6 +1446,7 @@ pub fn render_chat_chunk(
     let mut delta = Object::new();
     let mut finish: Option<FinishReason> = None;
     let mut usage: Option<Value> = None;
+    let mut logprobs: Option<Value> = None;
 
     match event {
         CanonicalEvent::Start { .. } => {
@@ -1386,6 +1473,10 @@ pub fn render_chat_chunk(
             wrapper.push("function", Value::Object(function));
             delta.push("tool_calls", Value::Array(vec![Value::Object(wrapper)]));
         }
+        // Its own chunk with an empty delta, right after the text it scores;
+        // nothing for a caller that did not ask, as in the body.
+        CanonicalEvent::Logprobs(_) if !request.sampling.token_controls.logprobs => return None,
+        CanonicalEvent::Logprobs(tokens) => logprobs = Some(render_logprobs(tokens)),
         CanonicalEvent::Finish { reason } => finish = Some(*reason),
         CanonicalEvent::Usage(u) => {
             let view = super::UsageView::of(Some(*u));
@@ -1408,6 +1499,7 @@ pub fn render_chat_chunk(
     let mut choice = Object::new();
     choice.push("index", Value::from(0i64));
     choice.push("delta", Value::Object(delta));
+    choice.push_opt("logprobs", logprobs);
     choice.push(
         "finish_reason",
         finish.map_or(Value::Null, |r| Value::from(r.openai_str())),
@@ -2156,8 +2248,9 @@ impl ResponsesStreamState {
                 frames.push(error_frame(error));
                 self.stopped = true;
             }
-            // Neither embeddings nor rerank scores reach a Responses caller.
-            CanonicalEvent::Embedding { .. } | CanonicalEvent::Score { .. } => {}
+            // Neither embeddings nor rerank scores reach a Responses caller,
+            // and `parse_responses_request` refuses a request for logprobs.
+            CanonicalEvent::Embedding { .. } | CanonicalEvent::Score { .. } | CanonicalEvent::Logprobs(_) => {}
         }
 
         frames
@@ -2408,6 +2501,98 @@ mod tests {
         assert_eq!(request.sampling.top_p, Some(0.0));
         assert_eq!(request.sampling.seed, Some(0));
         assert!(!request.sampling.is_unset());
+    }
+
+    #[test]
+    fn token_controls_parse_bounded_and_sorted() {
+        let request = parse_chat(
+            r#"{"model":"m","messages":[{"role":"user","content":"x"}],"logprobs":true,"top_logprobs":20,"logit_bias":{"33":100,"32":-100.0}}"#,
+        )
+        .expect("parses");
+        let controls = &request.sampling.token_controls;
+        assert!(controls.logprobs);
+        assert_eq!(controls.top_logprobs, Some(20));
+        assert_eq!(controls.logit_bias, vec![(32, -100.0), (33, 100.0)]);
+        assert!(request.requires_logprobs());
+
+        // Asking for nothing narrows nothing.
+        let quiet = parse_chat(
+            r#"{"model":"m","messages":[{"role":"user","content":"x"}],"logprobs":false,"top_logprobs":0,"logit_bias":{}}"#,
+        )
+        .expect("parses");
+        assert!(!quiet.requires_logprobs());
+
+        for (bad, param) in [
+            (r#""logprobs":true,"top_logprobs":21"#, "top_logprobs"),
+            (r#""top_logprobs":3"#, "top_logprobs"),
+            (r#""logprobs":true,"top_logprobs":-1"#, "top_logprobs"),
+            (r#""logit_bias":{"a":1}"#, "logit_bias"),
+            (r#""logit_bias":{"-1":1}"#, "logit_bias"),
+            (r#""logit_bias":{"7":1,"007":1}"#, "logit_bias"),
+            (r#""logit_bias":{"7":101}"#, "logit_bias"),
+            (r#""logit_bias":{"7":"1"}"#, "logit_bias"),
+            (r#""logit_bias":[7]"#, "logit_bias"),
+        ] {
+            let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],{bad}}}"#);
+            let error = parse_chat(&body).expect_err(bad);
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{bad}");
+            assert_eq!(error.param.as_ref().map(|p| p.as_str()), Some(param), "{bad}");
+        }
+        let many = (0..=64).map(|id| format!(r#""{id}":1"#)).collect::<Vec<_>>().join(",");
+        let body = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],"logit_bias":{{{many}}}}}"#);
+        let error = parse_chat(&body).expect_err("65 token ids");
+        assert_eq!(error.param.as_ref().map(|p| p.as_str()), Some("logit_bias"));
+    }
+
+    #[test]
+    fn a_responses_request_for_logprobs_is_refused_not_ignored() {
+        // OpenAI's Responses API takes `top_logprobs` alone; it gets this
+        // refusal, not Chat's "needs logprobs".
+        for asks in [r#""logprobs":true"#, r#""top_logprobs":5"#] {
+            let error = parse_responses(&format!(r#"{{"model":"m","input":"x",{asks}}}"#)).expect_err(asks);
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{asks}");
+            assert_eq!(error.param.as_ref().map(|p| p.as_str()), Some("logprobs"), "{asks}");
+        }
+        assert!(parse_responses(r#"{"model":"m","input":"x","top_logprobs":0}"#).is_ok());
+    }
+
+    #[test]
+    fn logprobs_render_in_the_body_and_the_stream() {
+        let mut request = parse_chat(r#"{"model":"m","messages":[{"role":"user","content":"x"}],"logprobs":true}"#)
+            .expect("parses");
+        let token = |t: &str, lp: f64, top: Vec<TokenLogprob>| TokenLogprob {
+            token: t.to_owned(),
+            logprob: lp,
+            bytes: Some(t.as_bytes().to_vec()),
+            top_logprobs: top,
+        };
+        let tokens = vec![token("B", -0.25, vec![token("B", -0.25, Vec::new()), token("A", -1.5, Vec::new())])];
+        let events = [
+            CanonicalEvent::TextDelta("B".to_owned()),
+            CanonicalEvent::Logprobs(tokens.clone()),
+            CanonicalEvent::Finish { reason: FinishReason::Stop },
+        ];
+
+        let body = parse(render_chat_response(&request, &accumulate(&events), 0).as_bytes(), &Limits::DEFAULT).unwrap();
+        let content = body.get("choices").and_then(|c| c.index(0)).and_then(|c| c.get("logprobs")).and_then(|l| l.get("content")).expect("rendered");
+        let first = content.index(0).expect("one token");
+        assert_eq!(first.field_str("token").unwrap(), "B");
+        assert_eq!(first.opt_field_f64("logprob").unwrap(), Some(-0.25));
+        assert_eq!(first.get("bytes").and_then(|b| b.index(0)).and_then(Value::as_u64), Some(66));
+        let top = first.field_array("top_logprobs").unwrap();
+        assert_eq!(top[1].field_str("token").unwrap(), "A");
+        assert!(top[1].get("top_logprobs").is_none());
+
+        let chunk = render_chat_chunk(&request, &CanonicalEvent::Logprobs(tokens), 0).expect("a chunk");
+        let chunk = parse(chunk.as_bytes(), &Limits::DEFAULT).unwrap();
+        let choice = chunk.get("choices").and_then(|c| c.index(0)).unwrap();
+        assert_eq!(choice.get("logprobs").and_then(|l| l.get("content")).and_then(|c| c.index(0)).and_then(|t| t.opt_field_f64("logprob").ok().flatten()), Some(-0.25));
+
+        // A caller that did not ask gets no field, and no chunk.
+        request.sampling.token_controls.logprobs = false;
+        let body = parse(render_chat_response(&request, &accumulate(&events), 0).as_bytes(), &Limits::DEFAULT).unwrap();
+        assert!(body.get("choices").and_then(|c| c.index(0)).and_then(|c| c.get("logprobs")).is_none());
+        assert!(render_chat_chunk(&request, &events[1], 0).is_none());
     }
 
     #[test]

@@ -130,6 +130,8 @@ pub fn parse_messages_request(
         // The Anthropic protocol has no spelling for llama.cpp's samplers; an
         // alias's defaults still apply (`LlamaCppSampling`).
         llamacpp: LlamaCppSamplers::default(),
+        // Nor for log-probabilities.
+        token_controls: Default::default(),
     };
     if let Err(param) = sampling.validate() {
         return Err(
@@ -711,8 +713,9 @@ impl StreamRenderer {
                 frames.push(error_frame(error));
                 self.stopped = true;
             }
-            // Neither embeddings nor rerank scores reach a Messages caller.
-            CanonicalEvent::Embedding { .. } | CanonicalEvent::Score { .. } => {}
+            // Neither embeddings nor rerank scores reach a Messages caller,
+            // and this protocol cannot ask for logprobs.
+            CanonicalEvent::Embedding { .. } | CanonicalEvent::Score { .. } | CanonicalEvent::Logprobs(_) => {}
         }
 
         frames

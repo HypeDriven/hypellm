@@ -67,6 +67,7 @@ const EXCLUSION_MEANINGS = {
   modality_unsupported: 'The target does not accept a required input modality.',
   tools_unsupported: 'The target does not support tool calling.',
   structured_output_unsupported: 'The target does not support the requested response format.',
+  logprobs_unsupported: 'The target does not declare logprobs, so it cannot return logprobs or apply logit_bias.',
   streaming_unsupported: 'The target does not support streaming.',
   context_window_too_small: "The input exceeds the target's context window.",
   output_limit_too_small: "The requested output length exceeds the target's limit.",

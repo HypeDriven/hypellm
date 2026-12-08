@@ -893,6 +893,11 @@ impl PolicySnapshot {
             }
             _ => {}
         }
+        // Excluded rather than forwarded: a target that ignores the fields
+        // answers without the numbers the caller asked for.
+        if req.requires_logprobs() && !caps.logprobs {
+            return Err(ExclusionReason::LogprobsUnsupported);
+        }
 
         // The document constant this target declares, not the byte-derived
         // figure: a scanned PDF is megabytes and few tokens, and a dense text
@@ -2304,6 +2309,14 @@ mod tests {
                 ExclusionReason::StructuredOutputUnsupported,
             ),
             (
+                "logprobs",
+                "local:qwen",
+                Box::new(|_s: &mut PolicySnapshot, r: &mut CanonicalRequest| {
+                    r.sampling.token_controls.logit_bias = vec![(32, 100.0)];
+                }),
+                ExclusionReason::LogprobsUnsupported,
+            ),
+            (
                 "operation",
                 "local:qwen",
                 Box::new(|_s: &mut PolicySnapshot, r: &mut CanonicalRequest| {
@@ -2365,6 +2378,37 @@ mod tests {
                 Some(expected),
                 "case: {name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_logprobs_request_goes_only_to_a_target_declaring_logprobs() {
+        let mut s = snapshot();
+        if let Some(t) = s.targets.get_mut(&tid("deepseek:coder")) {
+            t.capabilities.logprobs = true;
+        }
+        s.bindings.push(Binding {
+            id: bid("all"),
+            scope: BindingScope::Tenant(TenantId::new("acme").unwrap()),
+            model: ModelSelector::Any,
+            preferences: vec![TargetPreference {
+                selector: TargetSelector::Any,
+                rank: 0,
+                weight: 0,
+            }],
+            denies: Vec::new(),
+            allows: Vec::new(),
+            pin: None,
+            emergency_fallback: Vec::new(),
+            priority: 0,
+        });
+        let mut req = request("code-premium");
+        req.sampling.token_controls.logit_bias = vec![(32, 100.0)];
+        let outcome = route(&s, &req);
+        assert_eq!(chosen(&outcome), Some("deepseek:coder"));
+        assert_eq!(outcome.candidates.len(), 1);
+        for other in ["local:qwen", "anthropic:claude", "openai:gpt"] {
+            assert_eq!(excluded_for(&outcome, other), Some(ExclusionReason::LogprobsUnsupported), "{other}");
         }
     }
 

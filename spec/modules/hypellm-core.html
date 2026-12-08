@@ -307,7 +307,7 @@ per 14) but says nothing about <em>volume</em>. Bounding event size and count is
 caller's obligation (3.2, 14); a caller that pumps an unbounded stream through
 this type has an unbounded buffer.</p>
 <p><strong>Redaction is hand-written and unchecked.</strong> <code>CanonicalRequest</code>, <code>Message</code>,
-<code>ContentPart</code>, <code>ImageSource</code>, <code>ToolCall</code>, <code>CanonicalEvent</code>, and <code>ToolCallDelta</code>
+<code>ContentPart</code>, <code>ImageSource</code>, <code>ToolCall</code>, <code>CanonicalEvent</code>, <code>ToolCallDelta</code> and <code>TokenLogprob</code>
 each carry a manual <code>Debug</code> that prints shape and byte counts only. There is no
 derive and no compiler assistance: adding a field that holds prompt text, model
 output, or a caller-supplied URL without also editing that <code>Debug</code> leaks it into
@@ -423,6 +423,16 @@ gate.</p>
 <td>Stop sequences</td>
 <td>8</td>
 <td><code>Sampling::validate</code></td>
+</tr>
+<tr>
+<td><code>top_logprobs</code>, <code>logit_bias</code></td>
+<td><code>top_logprobs</code> at most 20 and only with <code>logprobs</code>; <code>logit_bias</code> at most 64 entries, each finite, <code>-100.0..=100.0</code></td>
+<td><code>TokenControls::validate</code></td>
+</tr>
+<tr>
+<td>Accumulated logprobs</td>
+<td>262,144 tokens or 64 MiB held, whichever first</td>
+<td><code>event::limits::MAX_LOGPROB_TOKENS</code>, <code>event::limits::MAX_LOGPROB_BYTES</code></td>
 </tr>
 <tr>
 <td>Cost class</td>

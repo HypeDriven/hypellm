@@ -442,7 +442,7 @@ target id=local:qwen provider=local model=qwen2.5-coder-32b local=true \
        operations=chat modalities=text streaming=true tools=true \
        context=65536 max_output=8192 cost=0 residency=eu concurrency=4 rps=20
 target id=openai:gpt provider=openai model=gpt-4.1 operations=chat,embeddings \
-       streaming=true tools=true json_mode=true structured_output=true \
+       streaming=true tools=true json_mode=true structured_output=true logprobs=true \
        context=128000 max_output=16384 cost=4 residency=us
 target id=anthropic:claude provider=anthropic model=claude-sonnet-5 \
        operations=chat streaming=true tools=true prompt_caching=true \
@@ -616,6 +616,7 @@ role_binding subject=group:platform role=operator
         // Never declared, so never granted — specification 23.
         assert!(!qwen.capabilities.json_mode);
         assert!(!qwen.capabilities.structured_output);
+        assert!(!qwen.capabilities.logprobs);
         assert!(!qwen.capabilities.prompt_caching);
         assert!(!qwen.capabilities.reasoning);
         assert_eq!(qwen.capabilities.embedding_dimensions, None);
@@ -627,6 +628,7 @@ role_binding subject=group:platform role=operator
             .expect("target");
         assert!(gpt.capabilities.supports_operation(Operation::Embeddings));
         assert!(gpt.capabilities.json_mode);
+        assert!(gpt.capabilities.logprobs);
         assert!(!gpt.is_local);
         assert_eq!(gpt.admin_state, AdminState::Enabled);
     }

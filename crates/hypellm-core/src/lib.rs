@@ -369,6 +369,7 @@ mod invariant_tests {
             ExclusionReason::ModalityUnsupported,
             ExclusionReason::ToolsUnsupported,
             ExclusionReason::StructuredOutputUnsupported,
+            ExclusionReason::LogprobsUnsupported,
             ExclusionReason::StreamingUnsupported,
             ExclusionReason::ContextWindowTooSmall,
             ExclusionReason::OutputLimitTooSmall,

@@ -122,6 +122,7 @@ fn capabilities() -> Capabilities {
         parallel_tool_calls: true,
         json_mode: true,
         structured_output: true,
+        logprobs: false,
         reasoning: false,
         prompt_caching: false,
         max_context_tokens: 200_000,

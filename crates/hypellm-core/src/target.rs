@@ -400,6 +400,8 @@ pub struct Capabilities {
     pub json_mode: bool,
     /// Whether it supports schema-constrained output.
     pub structured_output: bool,
+    /// Whether it honours `logprobs`, `top_logprobs` and `logit_bias` on chat.
+    pub logprobs: bool,
     /// Whether it exposes reasoning content.
     pub reasoning: bool,
     /// Whether prompt caching may be requested.
@@ -436,6 +438,7 @@ impl Default for Capabilities {
             parallel_tool_calls: false,
             json_mode: false,
             structured_output: false,
+            logprobs: false,
             reasoning: false,
             prompt_caching: false,
             max_context_tokens: 0,
@@ -778,6 +781,7 @@ mod tests {
         assert!(!c.tools);
         assert!(!c.json_mode);
         assert!(!c.structured_output);
+        assert!(!c.logprobs);
         assert!(!c.prompt_caching);
         assert_eq!(c.max_context_tokens, 0);
         assert_eq!(c.max_output_tokens, 0);

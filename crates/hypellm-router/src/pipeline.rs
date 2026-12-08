@@ -1935,6 +1935,18 @@ fn no_candidate_error(
         .with_retry_after(CAPACITY_RETRY_AFTER_SECS);
     }
 
+    // Named, so a caller knows which field to drop or which alias to use.
+    if exclusions
+        .iter()
+        .all(|e| e.reason == ExclusionReason::LogprobsUnsupported)
+    {
+        return RouterError::new(
+            ErrorCode::NoEligibleTarget,
+            "no target for this model returns logprobs or accepts logit_bias",
+        )
+        .with_param("logprobs");
+    }
+
     RouterError::new(
         ErrorCode::NoEligibleTarget,
         "no target met the policy, health, and capability requirements",
@@ -2788,13 +2800,46 @@ mod tests {
                 description: None,
             },
         );
-        let exclusions = vec![Exclusion {
-            target: TargetId::new("t").unwrap(),
-            reason: ExclusionReason::ContextWindowTooSmall,
-        }];
+        // One target lacking logprobs does not make logprobs the reason.
+        let exclusions = vec![
+            Exclusion {
+                target: TargetId::new("t").unwrap(),
+                reason: ExclusionReason::ContextWindowTooSmall,
+            },
+            Exclusion {
+                target: TargetId::new("u").unwrap(),
+                reason: ExclusionReason::LogprobsUnsupported,
+            },
+        ];
         let error = no_candidate_error(&exclusions, &snapshot, &request_for("code-premium"));
         assert_eq!(error.code, ErrorCode::NoEligibleTarget);
         assert_eq!(error.status(), 503);
+        assert!(error.param.is_none());
+    }
+
+    #[test]
+    fn a_logprobs_refusal_names_the_field() {
+        let mut snapshot = empty_snapshot();
+        let alias = AliasId::new("code-premium").unwrap();
+        snapshot.aliases.insert(
+            alias.clone(),
+            hypellm_core::target::Alias {
+                id: alias,
+                capability: None,
+                permitted_targets: vec![TargetId::new("t").unwrap()],
+                allow_family_failover: false,
+                llamacpp_sampling: Default::default(),
+                description: None,
+            },
+        );
+        let exclusions = vec![Exclusion {
+            target: TargetId::new("t").unwrap(),
+            reason: ExclusionReason::LogprobsUnsupported,
+        }];
+        let error = no_candidate_error(&exclusions, &snapshot, &request_for("code-premium"));
+        assert_eq!(error.code, ErrorCode::NoEligibleTarget);
+        assert_eq!(error.param.expect("param").as_str(), "logprobs");
+        assert!(error.detail.as_str().contains("logprobs"));
     }
 
     #[test]

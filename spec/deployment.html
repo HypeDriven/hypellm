@@ -1472,7 +1472,7 @@ records appear in.</p>
 </tr>
 <tr>
 <td><code>target</code></td>
-<td><code>capabilities</code>, <code>quality_class</code>, <code>reasoning_efforts</code>, <code>effort_multipliers</code>, <code>document_token_estimate</code>, <code>bytes_per_token</code>, and <code>document</code> among <code>modalities</code></td>
+<td><code>capabilities</code>, <code>quality_class</code>, <code>reasoning_efforts</code>, <code>effort_multipliers</code>, <code>document_token_estimate</code>, <code>bytes_per_token</code>, <code>logprobs</code> (the target honours <code>logprobs</code>, <code>top_logprobs</code> and <code>logit_bias</code> on chat; default <code>false</code>; a target without it is excluded for a request setting any of them, with <code>logprobs_unsupported</code>), and <code>document</code> among <code>modalities</code></td>
 </tr>
 </tbody>
 </table></div>

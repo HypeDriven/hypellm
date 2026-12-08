@@ -689,6 +689,7 @@ export async function mount(container, ctx) {
       ['Tool calls', yesNo(capabilities.tools)],
       ['JSON mode', yesNo(capabilities.json_mode)],
       ['Structured output', yesNo(capabilities.structured_output)],
+      ['Logprobs and logit bias', yesNo(capabilities.logprobs)],
       ['Maximum context tokens', formatCount(numberOf(capabilities.max_context_tokens))],
       ['Maximum output tokens', formatCount(numberOf(capabilities.max_output_tokens))],
     ]);

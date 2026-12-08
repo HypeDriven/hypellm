@@ -2486,6 +2486,7 @@ fn build_target(f: &Fields<'_>) -> Result<(Target, Position), ConfigError> {
         parallel_tool_calls: f.bool_field("parallel_tools", false)?,
         json_mode: f.bool_field("json_mode", false)?,
         structured_output: f.bool_field("structured_output", false)?,
+        logprobs: f.bool_field("logprobs", false)?,
         reasoning: f.bool_field("reasoning", false)?,
         prompt_caching: f.bool_field("prompt_caching", false)?,
         max_context_tokens: f.u32_field("context", 0)?,

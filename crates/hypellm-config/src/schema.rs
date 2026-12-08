@@ -153,6 +153,7 @@ pub const SCHEMAS: &[Schema] = &[
             "parallel_tools",
             "json_mode",
             "structured_output",
+            "logprobs",
             "reasoning",
             "prompt_caching",
             "context",

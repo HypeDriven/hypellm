@@ -50,6 +50,8 @@ pub enum ExclusionReason {
     ToolsUnsupported,
     /// The target does not support the requested response format.
     StructuredOutputUnsupported,
+    /// The target does not honour `logprobs`, `top_logprobs` or `logit_bias`.
+    LogprobsUnsupported,
     /// The target does not support streaming.
     StreamingUnsupported,
     /// The request's input exceeds the target's context window.
@@ -146,6 +148,7 @@ impl ExclusionReason {
             Self::ModalityUnsupported => "modality_unsupported",
             Self::ToolsUnsupported => "tools_unsupported",
             Self::StructuredOutputUnsupported => "structured_output_unsupported",
+            Self::LogprobsUnsupported => "logprobs_unsupported",
             Self::StreamingUnsupported => "streaming_unsupported",
             Self::ContextWindowTooSmall => "context_window_too_small",
             Self::OutputLimitTooSmall => "output_limit_too_small",
@@ -252,6 +255,7 @@ impl ExclusionReason {
             Self::ModalityUnsupported,
             Self::ToolsUnsupported,
             Self::StructuredOutputUnsupported,
+            Self::LogprobsUnsupported,
             Self::StreamingUnsupported,
             Self::ContextWindowTooSmall,
             Self::OutputLimitTooSmall,
