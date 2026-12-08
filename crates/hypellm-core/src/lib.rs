@@ -167,6 +167,7 @@ mod invariant_tests {
                 enabled: true,
                 egress_profile: "local".to_owned(),
                 recovery_wait_ms: 0,
+                on_demand: false,
             },
         );
         s.targets.insert(

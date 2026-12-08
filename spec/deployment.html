@@ -1172,7 +1172,12 @@ target of the alias unreachable for longer than the alias's recovery wait, a new
 request is refused at once with <code>503</code> and <code>Retry-After: 60</code> rather than held
 for the whole wait; <code>hypellm_recovery_waits_total</code> counts it as <code>outlived</code>.
 Targets the probe does not watch (fleet deployments, or with probing off) never
-count as outlived.</li>
+count as outlived, and nor do targets whose provider sets <code>on_demand=true</code>:
+an outside autoscaler (KEDA scaling to zero, for one) starts that endpoint when
+requests wait for it, so however long it has been down it is cold, not stopped.
+Its requests wait for the full recovery wait and are counted in
+<code>hypellm_pending_requests{reason="recovery"}</code>, which is what such an
+autoscaler watches.</li>
 <li><strong>Jobs:</strong> a job shim's provider (<code>family=job</code>) that does not set
 <code>recovery_wait_ms</code> waits out an outage for the job's whole patience, since a
 queued job holds no connection. An explicit <code>recovery_wait_ms=0</code> still fails

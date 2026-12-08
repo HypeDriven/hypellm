@@ -131,6 +131,7 @@ pub const SCHEMAS: &[Schema] = &[
             "egress",
             "ports",
             "recovery_wait_ms",
+            "on_demand",
             "machine",
         ],
         singleton: false,

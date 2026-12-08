@@ -2280,6 +2280,7 @@ fn build_provider(
                 }
                 wait
             },
+            on_demand: f.bool_field("on_demand", false)?,
         },
         profile,
         f.position(),

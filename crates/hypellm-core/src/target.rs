@@ -361,6 +361,10 @@ pub struct Provider {
     /// candidate is unreachable, in milliseconds. Zero fails at once.
     /// Defaults to fifteen minutes for machines and active fleet providers.
     pub recovery_wait_ms: u64,
+    /// Whether something outside the router (an autoscaler) starts this
+    /// provider on demand, so an outage of any length is a cold start, never
+    /// "stopped on purpose": its targets never count as outlived.
+    pub on_demand: bool,
 }
 
 /// What a target can do.
