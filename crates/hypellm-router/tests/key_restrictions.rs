@@ -264,12 +264,32 @@ binding id=default scope=tenant:acme model=* prefer=near:model,far:model
         targets: Some([TargetId::new("far:model").unwrap()].into_iter().collect()),
         ..KeyRestriction::default()
     });
+    // The near target has already served chat. Its positive evidence cannot
+    // make the alias reachable to this key while the far target is unobserved.
+    let availability = harness.request("GET", "/v1/model-availability", "");
+    assert_eq!(availability.status, 200);
+    let json = availability.json();
+    assert_eq!(
+        json.field_array("data").unwrap()[0]
+            .field_str("status")
+            .unwrap(),
+        "unknown"
+    );
     for _ in 0..3 {
         let response = harness.request("POST", "/v1/chat/completions", &chat("agent", "x"));
         assert_eq!(response.status, 200, "{}", response.body);
     }
     assert_eq!(preferred.served(), 1, "a restricted target was dialled");
     assert_eq!(allowed.served(), 3);
+    let availability = harness.request("GET", "/v1/model-availability", "");
+    assert_eq!(availability.status, 200);
+    let json = availability.json();
+    assert_eq!(
+        json.field_array("data").unwrap()[0]
+            .field_str("status")
+            .unwrap(),
+        "reachable"
+    );
 
     // Restricted to a target the alias does not have: nothing remains, and it
     // answers as an alias the key cannot see, which is what `/v1/models`
@@ -288,6 +308,9 @@ binding id=default scope=tenant:acme model=* prefer=near:model,far:model
             .unwrap()
             .is_empty()
     );
+    let availability = harness.request("GET", "/v1/model-availability", "");
+    assert_eq!(availability.status, 200);
+    assert!(availability.json().field_array("data").unwrap().is_empty());
     assert_eq!(preferred.served() + allowed.served(), 4);
 }
 

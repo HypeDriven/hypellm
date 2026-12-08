@@ -253,6 +253,98 @@ fn the_model_list_shows_only_authorized_aliases() {
 }
 
 #[test]
+fn model_availability_uses_only_cached_observations_and_operator_state() {
+    use hypellm_core::health::{PROBE_FAILURES_TO_EXCLUDE, PROBE_SUCCESSES_TO_RESTORE};
+    use hypellm_core::ids::TargetId;
+    use hypellm_core::target::AdminState;
+
+    let harness = Harness::default(chat_completion_response());
+    let target = TargetId::new("local:model").unwrap();
+    let health = &harness.router.state.health;
+    let status = || {
+        let response = harness.request("GET", "/v1/model-availability", "", true);
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(
+            response
+                .head
+                .to_ascii_lowercase()
+                .contains("cache-control: private, no-store")
+        );
+        let json = response.json();
+        let aliases = json.field_array("data").unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].as_object().unwrap().iter().count(), 2);
+        assert_eq!(aliases[0].field_str("id").unwrap(), "test-alias");
+        aliases[0].field_str("status").unwrap().to_owned()
+    };
+
+    let unauthenticated = harness.request("GET", "/v1/model-availability", "", false);
+    assert_eq!(unauthenticated.status, 401);
+    assert!(!unauthenticated.body.contains("test-alias"));
+    let status_key = harness
+        .router
+        .state
+        .keys
+        .create(
+            hypellm_core::ids::TenantId::new("acme").unwrap(),
+            hypellm_core::ids::PrincipalId::new("svc:other").unwrap(),
+            vec![hypellm_auth::Scope::Embeddings],
+            None,
+            hypellm_auth::SourceRestriction::Any,
+            None,
+            harness.router.state.clock.wall_millis(),
+        )
+        .unwrap()
+        .into_secret();
+    let forbidden = harness.raw(&format!(
+        "GET /v1/model-availability HTTP/1.1\r\nHost: router.test\r\nConnection: close\r\nAuthorization: Bearer {status_key}\r\n\r\n"
+    ));
+    assert_eq!(forbidden.status, 403);
+    assert!(!forbidden.body.contains("test-alias"));
+
+    assert_eq!(status(), "unknown");
+    assert!(health.probe_status(&target).is_none());
+    for _ in 0..PROBE_FAILURES_TO_EXCLUDE {
+        health.record_probe(&target, false);
+    }
+    assert_eq!(status(), "unavailable");
+    for _ in 0..PROBE_SUCCESSES_TO_RESTORE {
+        health.record_probe(&target, true);
+    }
+    assert_eq!(status(), "reachable");
+    health.set_admin_state(&target, Some(AdminState::Draining));
+    assert_eq!(status(), "unavailable");
+    health.set_admin_state(&target, None);
+    assert_eq!(status(), "reachable");
+    assert_eq!(
+        harness.upstream.served(),
+        0,
+        "discovery called the provider"
+    );
+}
+
+#[test]
+fn model_availability_hides_aliases_granted_to_another_tenant() {
+    let upstream = FakeUpstream::start(chat_completion_response());
+    let config = default_config_text(upstream.address.port())
+        + "tenant id=other\nalias id=other-alias targets=local:model\ngrant scope=tenant:other model=other-alias allow=true\n";
+    let config = config.replace(
+        "grant scope=tenant:acme model=* allow=true",
+        "grant scope=tenant:acme model=test-alias allow=true",
+    );
+    let router = router_with_config(&upstream, &config);
+    let harness = Harness::start(upstream, router);
+    for path in ["/v1/models", "/v1/model-availability"] {
+        let response = harness.request("GET", path, "", true);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let json = response.json();
+        let aliases = json.field_array("data").unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].field_str("id").unwrap(), "test-alias");
+    }
+}
+
+#[test]
 fn the_metrics_exposition_is_not_reachable_from_the_data_plane() {
     // Specification 17's exposition lists target identifiers, queue depths,
     // breaker states, auth failure counts, and the active configuration
