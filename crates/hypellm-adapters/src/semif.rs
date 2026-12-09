@@ -187,17 +187,20 @@ impl Adapter for SemIfAdapter {
 
     fn encode_headers(
         &self,
-        _credential: Option<&CredentialHandle<'_>>,
+        credential: Option<&CredentialHandle<'_>>,
         meta: &RequestMeta<'_>,
     ) -> SensitiveHeaders {
-        // No authentication header, and no place to put one: `serve.py` reads
-        // none. A credential configured for this provider is therefore not
-        // silently sent somewhere it would not be checked — it is not sent at
-        // all, and `spec/deferred-issues.html` says so.
+        // A bearer only when the provider declares a credential. The llama.cpp
+        // `serve.py` scorer reads no header, so its providers declare none and
+        // nothing is sent; squidDGX's `/score` listener checks one, so its
+        // providers declare the same credential as the engine port.
         let mut headers = SensitiveHeaders::new();
         headers.push("content-type", "application/json");
         headers.push("accept", "application/json");
         headers.push("x-request-id", meta.request_id.clone());
+        if let Some(secret) = credential.and_then(CredentialHandle::expose_str) {
+            headers.push_secret("authorization", format!("Bearer {secret}"));
+        }
         headers
     }
 
@@ -613,25 +616,31 @@ mod tests {
     }
 
     #[test]
-    fn no_credential_is_ever_written_into_a_scorer_request() {
-        // The scorer reads no authentication header. An adapter that sent one
-        // anyway would be handing a secret to a service that cannot check it
-        // and will log the request line.
+    fn a_scorer_gets_a_bearer_only_when_its_provider_declares_a_credential() {
+        // squidDGX's `/score` checks a bearer; `serve.py` reads none and its
+        // providers declare no credential. Either way the secret appears only
+        // as the authorization header, never in a redacting Debug rendering.
         use hypellm_core::ids::CredentialRef;
         let reference = CredentialRef::new("cred_scorer").expect("valid identifier");
-        let handle = CredentialHandle::new(&reference, b"sk-should-never-be-sent");
+        let handle = CredentialHandle::new(&reference, b"sk-scorer-secret");
         let target = target_fixture();
         let endpoint = endpoint_fixture("scorer.example");
-        let headers = SemIfAdapter.encode_headers(
-            Some(&handle),
-            &meta_fixture(&target, &endpoint, false),
-        );
-        let rendered = format!("{headers:?}");
-        assert!(!rendered.contains("sk-should-never"));
+        let meta = meta_fixture(&target, &endpoint, false);
+
+        let with = SemIfAdapter.encode_headers(Some(&handle), &meta);
+        assert!(!format!("{with:?}").contains("sk-scorer-secret"));
+        let auth: Vec<_> = with
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .collect();
+        assert_eq!(auth.len(), 1, "exactly one authorization header");
+        assert!(auth.first().is_some_and(|(_, value)| *value == "Bearer sk-scorer-secret"));
+
+        let without = SemIfAdapter.encode_headers(None, &meta);
         assert!(
-            !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")
+            !without.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")
                 || name.eq_ignore_ascii_case("x-api-key")),
-            "the scorer takes no credential, so none is sent"
+            "no credential declared, so none is sent"
         );
     }
 
