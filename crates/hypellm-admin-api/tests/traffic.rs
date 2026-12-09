@@ -151,6 +151,7 @@ fn live_rows_keep_concurrent_requests_distinct_and_respect_usage_scope() {
             include_usage: false,
         },
         hints: Default::default(),
+        delegation: Default::default(),
     };
     let key = KeyId::new("request-key").unwrap();
     let first = admin

@@ -7868,6 +7868,8 @@ fn build_scenario(
                     .unwrap_or(false),
                 ..RoutingHints::default()
             },
+            // A simulation asks no gate, so it carries no token to ask with.
+            delegation: Default::default(),
         },
     })
 }

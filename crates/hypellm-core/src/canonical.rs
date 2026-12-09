@@ -1048,6 +1048,52 @@ impl ClientProtocol {
     }
 }
 
+/// The caller's delegated end-user token (`X-SG-On-Behalf-Of`).
+///
+/// Read by exactly one thing: the LoRA serving gate, which introspects it to
+/// learn who the end user is. The router never parses it, never sends it to a
+/// provider (adapters build their headers from nothing), and never renders it:
+/// `Debug` says only whether one is present. Cloning a request shares the one
+/// copy rather than duplicating the secret.
+#[derive(Clone, Default)]
+pub struct Delegation(Option<std::sync::Arc<crate::sensitive::Sensitive<Vec<u8>>>>);
+
+impl Delegation {
+    /// Wrap a token. An empty one is absence.
+    #[must_use]
+    pub fn new(token: Vec<u8>) -> Self {
+        if token.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(std::sync::Arc::new(crate::sensitive::Sensitive::new(
+                token,
+                "delegated_token",
+            ))))
+        }
+    }
+
+    /// The token's bytes, empty when the caller sent none.
+    ///
+    /// Named `expose` so every read is greppable: the gate client is the one
+    /// reader.
+    #[must_use]
+    pub fn expose(&self) -> &[u8] {
+        self.0.as_ref().map_or(&[][..], |token| token.expose().as_slice())
+    }
+
+    /// Whether the caller sent one.
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl fmt::Debug for Delegation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.is_present() { "Delegation([redacted])" } else { "Delegation(none)" })
+    }
+}
+
 /// The canonical request.
 #[derive(Clone)]
 pub struct CanonicalRequest {
@@ -1088,6 +1134,8 @@ pub struct CanonicalRequest {
     pub stream: StreamOptions,
     /// Allowlisted routing hints.
     pub hints: RoutingHints,
+    /// The caller's delegated end-user token, for the LoRA serving gate only.
+    pub delegation: Delegation,
 }
 
 impl CanonicalRequest {
@@ -1369,6 +1417,7 @@ impl fmt::Debug for CanonicalRequest {
             .field("tools", &self.tools.len())
             .field("input_bytes", &self.input_byte_len())
             .field("stream", &self.stream.enabled)
+            .field("delegation", &self.delegation)
             .finish_non_exhaustive()
     }
 }
@@ -1410,6 +1459,7 @@ mod tests {
                 include_usage: false,
             },
             hints: RoutingHints::default(),
+            delegation: Default::default(),
         }
     }
 

@@ -203,6 +203,7 @@ fn request(content: Vec<ContentPart>) -> CanonicalRequest {
         },
         stream: StreamOptions::default(),
         hints: RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

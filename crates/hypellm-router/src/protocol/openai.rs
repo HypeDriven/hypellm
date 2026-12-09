@@ -248,6 +248,7 @@ pub fn parse_responses_request(
             include_usage: true,
         },
         hints: parse_hints(&value, context)?,
+        delegation: Default::default(),
     })
 }
 
@@ -315,6 +316,7 @@ pub fn parse_embeddings_request(
         // embeddings request silently got a remote target — a narrowing the
         // caller asked for and did not receive, with nothing to tell them.
         hints: parse_hints(&value, context)?,
+        delegation: Default::default(),
     })
 }
 
@@ -406,6 +408,7 @@ fn build_request(
             include_usage,
         },
         hints: parse_hints(value, context)?,
+        delegation: Default::default(),
     })
 }
 

@@ -51,6 +51,7 @@ fn request(tenant_id: &str, n: u128) -> CanonicalRequest {
         },
         stream: StreamOptions::default(),
         hints: RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

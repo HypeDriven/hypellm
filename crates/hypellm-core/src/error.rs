@@ -63,6 +63,15 @@ pub enum ErrorCode {
     JobNotReady,
     /// 500 — an internal fault. Never carries detail.
     InternalFault,
+    /// 403 — the LoRA serving gate does not entitle this caller to the
+    /// adapter the alias names. Never answered with the base model instead.
+    AdapterNotAuthorized,
+    /// 403 — the adapter the alias names has been retired.
+    AdapterRetired,
+    /// 503 — the LoRA serving gate could not decide, so no adapter is served.
+    AdapterGateUnavailable,
+    /// 503 — the gate chose an adapter no healthy target declares.
+    AdapterNotRoutable,
 }
 
 impl ErrorCode {
@@ -84,6 +93,10 @@ impl ErrorCode {
             Self::JobNotFound => "job_not_found",
             Self::JobNotReady => "job_not_ready",
             Self::InternalFault => "internal_fault",
+            Self::AdapterNotAuthorized => "adapter_not_authorized",
+            Self::AdapterRetired => "adapter_retired",
+            Self::AdapterGateUnavailable => "adapter_gate_unavailable",
+            Self::AdapterNotRoutable => "adapter_not_routable",
         }
     }
 
@@ -94,12 +107,12 @@ impl ErrorCode {
             Self::InvalidRequest => 400,
             Self::Unauthenticated => 401,
             Self::TokenBudgetExhausted => 402,
-            Self::Forbidden => 403,
+            Self::Forbidden | Self::AdapterNotAuthorized | Self::AdapterRetired => 403,
             Self::ModelNotFound | Self::JobNotFound => 404,
             Self::IdempotencyConflict | Self::JobNotReady => 409,
             Self::RateLimited | Self::CapacityExhausted => 429,
             Self::UpstreamInvalidResponse => 502,
-            Self::NoEligibleTarget => 503,
+            Self::NoEligibleTarget | Self::AdapterGateUnavailable | Self::AdapterNotRoutable => 503,
             Self::DeadlineExceeded => 504,
             Self::InternalFault => 500,
         }
@@ -128,10 +141,14 @@ impl ErrorCode {
             | Self::JobNotReady => "invalid_request_error",
             Self::Unauthenticated => "authentication_error",
             Self::TokenBudgetExhausted => "payment_required",
-            Self::Forbidden => "permission_error",
+            Self::Forbidden | Self::AdapterNotAuthorized | Self::AdapterRetired => {
+                "permission_error"
+            }
             Self::RateLimited | Self::CapacityExhausted => "rate_limit_error",
             Self::UpstreamInvalidResponse
             | Self::NoEligibleTarget
+            | Self::AdapterGateUnavailable
+            | Self::AdapterNotRoutable
             | Self::DeadlineExceeded
             | Self::InternalFault => "api_error",
         }
@@ -146,10 +163,15 @@ impl ErrorCode {
             }
             Self::Unauthenticated => "authentication_error",
             Self::TokenBudgetExhausted => "payment_required",
-            Self::Forbidden => "permission_error",
+            Self::Forbidden | Self::AdapterNotAuthorized | Self::AdapterRetired => {
+                "permission_error"
+            }
             Self::ModelNotFound | Self::JobNotFound => "not_found_error",
             Self::RateLimited | Self::CapacityExhausted => "rate_limit_error",
-            Self::UpstreamInvalidResponse | Self::NoEligibleTarget => "api_error",
+            Self::UpstreamInvalidResponse
+            | Self::NoEligibleTarget
+            | Self::AdapterGateUnavailable
+            | Self::AdapterNotRoutable => "api_error",
             Self::DeadlineExceeded => "timeout_error",
             Self::InternalFault => "api_error",
         }
@@ -173,6 +195,10 @@ impl ErrorCode {
             Self::JobNotFound,
             Self::JobNotReady,
             Self::InternalFault,
+            Self::AdapterNotAuthorized,
+            Self::AdapterRetired,
+            Self::AdapterGateUnavailable,
+            Self::AdapterNotRoutable,
         ]
     }
 }

@@ -259,6 +259,7 @@ mod invariant_tests {
                 include_usage: false,
             },
             hints: RoutingHints::default(),
+            delegation: Default::default(),
         }
     }
 
@@ -397,11 +398,17 @@ mod invariant_tests {
         .into_iter()
         .collect();
 
-        // These two come from the admission layer rather than the filter phase.
-        let produced_by_admission: BTreeSet<ExclusionReason> =
-            [ExclusionReason::BudgetExceeded, ExclusionReason::Unhealthy]
-                .into_iter()
-                .collect();
+        // These two come from the admission layer rather than the filter phase,
+        // and the third from the router's LoRA serving gate, which narrows the
+        // ranked candidates after routing (`hypellm_router::lora_gate::narrow`,
+        // exercised end to end by `hypellm-router/tests/lora_gate.rs`).
+        let produced_by_admission: BTreeSet<ExclusionReason> = [
+            ExclusionReason::BudgetExceeded,
+            ExclusionReason::Unhealthy,
+            ExclusionReason::AdapterNotGranted,
+        ]
+        .into_iter()
+        .collect();
 
         // The fleet planner is the producer for the rest. It lives in
         // `hypellm-fleet`, which depends on this crate rather than the other

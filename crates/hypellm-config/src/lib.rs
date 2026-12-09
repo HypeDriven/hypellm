@@ -56,7 +56,7 @@ pub mod parse;
 pub mod schema;
 
 pub use build::{
-    CredentialMeta, LocalUser, MAX_LOCAL_USERS, MAX_USERNAME_LEN, PriceSchedule, Quota,
+    AliasGate, CredentialMeta, GateErrorPolicy, GateMode, LocalUser, MAX_LOCAL_USERS, MAX_USERNAME_LEN, PriceSchedule, Quota,
     QuotaScope, RoleBinding, RoleSubject, Settings, TenantConfig, ValidatedConfig, build,
     price_in_effect,
 };
@@ -1544,6 +1544,7 @@ alias id=a targets=t
                 include_usage: false,
             },
             hints: hypellm_core::canonical::RoutingHints::default(),
+            delegation: Default::default(),
         };
 
         let outcome = c.snapshot.route(&ctx, &req, &IdealLiveState);

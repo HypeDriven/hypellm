@@ -90,6 +90,16 @@ pub struct Settings {
     pub session_absolute_secs: u64,
     /// Unix socket of the outbound TLS helper.
     pub tls_helper_socket: Option<String>,
+    /// Unix socket of the LoRA serving gate (`lora-gate`), which decides per
+    /// request whether a caller may be served an adapter. Required when any
+    /// alias declares `gate=`; the router holds none of the gate's secrets.
+    pub lora_gate_socket: Option<String>,
+    /// The whole of one gate exchange, connect to reply.
+    pub lora_gate_timeout_ms: u64,
+    /// Ceiling on a request served by an adapter, stream included: the lower
+    /// of this and the request deadline. It bounds how long an adapter keeps
+    /// answering a caller whose grant was revoked after admission.
+    pub lora_gate_max_stream_ms: u64,
     /// Directory holding durable state.
     pub state_dir: String,
     /// Audit records between signed checkpoints.
@@ -376,6 +386,9 @@ impl Default for Settings {
             session_idle_secs: 1_800,
             session_absolute_secs: 43_200,
             tls_helper_socket: None,
+            lora_gate_socket: None,
+            lora_gate_timeout_ms: 1_000,
+            lora_gate_max_stream_ms: 900_000,
             state_dir: "./state".to_owned(),
             audit_checkpoint_interval: 1_000,
             capture_bodies: false,
@@ -768,6 +781,48 @@ pub struct Machine {
     pub description: Option<String>,
 }
 
+/// How an alias is gated by the LoRA serving gate (`alias … gate=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateMode {
+    /// The gate picks whichever adapter the caller may use, or the base model.
+    Auto,
+    /// The alias names one adapter; a caller not entitled to it is refused,
+    /// never served the base model in its place.
+    Explicit,
+}
+
+impl GateMode {
+    /// The configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
+/// What a gated alias does when the gate cannot decide (`on_gate_error=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateErrorPolicy {
+    /// 503: nothing is served.
+    Refuse,
+    /// Serve a base (non-adapter) target. Only an `auto` alias may say so.
+    Base,
+}
+
+/// One gated alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasGate {
+    /// Automatic selection or one named adapter.
+    pub mode: GateMode,
+    /// What a gate failure does.
+    pub on_error: GateErrorPolicy,
+    /// For an explicit alias, the served name of its adapter: the upstream
+    /// model every one of its targets declares, and what the gate must reply.
+    pub adapter: Option<String>,
+}
+
 /// A fully validated configuration, ready to activate.
 #[derive(Debug, Clone)]
 pub struct ValidatedConfig {
@@ -820,6 +875,12 @@ pub struct ValidatedConfig {
     /// Providers whose record sets `recovery_wait_ms`, zero included. A job
     /// shim that does not waits out an outage for the job's whole patience.
     pub recovery_wait_explicit: BTreeSet<ProviderId>,
+    /// Aliases gated by the LoRA serving gate (`alias … gate=`).
+    pub gates: BTreeMap<AliasId, AliasGate>,
+    /// Targets whose upstream model is a LoRA adapter (`target … adapter=true`).
+    /// Reachable only through a gated alias, and only after the gate named
+    /// their model.
+    pub adapter_targets: BTreeSet<TargetId>,
     /// The canonical text this was built from.
     pub canonical: String,
     /// Digest of the canonical text.
@@ -983,6 +1044,7 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
 
     check_document_limits(&settings, &mut errors);
     check_probe_settings(&settings, &mut errors);
+    check_lora_gate_settings(&settings, &mut errors);
     check_conversation_affinity_settings(&settings, &mut errors);
 
     let tenants = collect(document, "tenant", &mut errors, build_tenant);
@@ -1017,7 +1079,9 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
 
     let targets_list = collect(document, "target", &mut errors, build_target);
     let mut targets: BTreeMap<TargetId, Target> = BTreeMap::new();
-    for (target, position) in targets_list {
+    let mut adapter_targets: BTreeSet<TargetId> = BTreeSet::new();
+    let mut target_positions: BTreeMap<TargetId, Position> = BTreeMap::new();
+    for (target, adapter, position) in targets_list {
         if targets.contains_key(&target.id) {
             errors.push(ConfigError::new(
                 "duplicate_id",
@@ -1053,13 +1117,18 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
                 continue;
             }
         }
+        if adapter {
+            adapter_targets.insert(target.id.clone());
+        }
+        target_positions.insert(target.id.clone(), position);
         targets.insert(target.id.clone(), target);
     }
 
     let aliases_list = collect(document, "alias", &mut errors, build_alias);
     let mut aliases: BTreeMap<AliasId, Alias> = BTreeMap::new();
     let mut formerly: Vec<(AliasId, AliasId, Position)> = Vec::new();
-    for (alias, former, position) in aliases_list {
+    let mut gates: BTreeMap<AliasId, AliasGate> = BTreeMap::new();
+    for (alias, former, gate, position) in aliases_list {
         formerly.extend(former.into_iter().map(|old| (old, alias.id.clone(), position)));
         if aliases.contains_key(&alias.id) {
             errors.push(ConfigError::new(
@@ -1099,8 +1168,27 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
                 ));
             }
         }
+        if let Some(gate) = check_gate(
+            &alias,
+            gate,
+            &targets,
+            &adapter_targets,
+            &settings,
+            position,
+            &mut errors,
+        ) {
+            gates.insert(alias.id.clone(), gate);
+        }
         aliases.insert(alias.id.clone(), alias);
     }
+    check_adapter_targets(
+        &targets,
+        &aliases,
+        &adapter_targets,
+        &gates,
+        &target_positions,
+        &mut errors,
+    );
 
     // A retired name redirects to exactly one alias, and is not itself an
     // alias: either would make the name mean two models.
@@ -1657,6 +1745,8 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
         machines,
         target_memory,
         alias_redirects,
+        gates,
+        adapter_targets,
         recovery_wait_explicit: document
             .of_kind("provider")
             .filter(|r| r.has("recovery_wait_ms"))
@@ -1666,6 +1756,159 @@ pub fn build(document: &Document, version: u64) -> Result<ValidatedConfig, Vec<C
         canonical,
         digest,
     })
+}
+
+/// Validate one alias's gate against its targets, completing it.
+///
+/// An explicit alias serves exactly one adapter: every target it names must
+/// be an adapter target, and all of them must declare the same upstream model,
+/// which becomes the served name the gate has to reply with. An auto alias
+/// needs at least one base target, or a `BASE` decision would have nowhere to
+/// go. Either needs the gate's socket.
+fn check_gate(
+    alias: &Alias,
+    gate: Option<AliasGate>,
+    targets: &BTreeMap<TargetId, Target>,
+    adapter_targets: &BTreeSet<TargetId>,
+    settings: &Settings,
+    position: Position,
+    errors: &mut Vec<ConfigError>,
+) -> Option<AliasGate> {
+    let mut gate = gate?;
+    if settings.lora_gate_socket.is_none() {
+        errors.push(ConfigError::new(
+            "gate_without_socket",
+            format!(
+                "alias '{}' declares gate={}, but settings names no lora_gate_socket",
+                alias.id,
+                gate.mode.as_str()
+            ),
+            position,
+        ));
+        return None;
+    }
+    let named: Vec<&Target> = alias
+        .permitted_targets
+        .iter()
+        .filter_map(|id| targets.get(id))
+        .collect();
+    match gate.mode {
+        GateMode::Explicit => {
+            let mut models: BTreeSet<&str> = BTreeSet::new();
+            for target in &named {
+                if !adapter_targets.contains(&target.id) {
+                    errors.push(ConfigError::new(
+                        "explicit_gate_base_target",
+                        format!(
+                            "alias '{}' is gate=explicit and names target '{}', which is not \
+                             adapter=true; an explicit alias serves its adapter or nothing",
+                            alias.id, target.id
+                        ),
+                        position,
+                    ));
+                    return None;
+                }
+                models.insert(target.native_model.as_str());
+            }
+            let mut models = models.into_iter();
+            match (models.next(), models.next()) {
+                (Some(model), None) => gate.adapter = Some(model.to_owned()),
+                _ => {
+                    errors.push(ConfigError::new(
+                        "explicit_gate_models",
+                        format!(
+                            "alias '{}' is gate=explicit, so all of its targets must serve the \
+                             same adapter model",
+                            alias.id
+                        ),
+                        position,
+                    ));
+                    return None;
+                }
+            }
+        }
+        GateMode::Auto => {
+            if named.iter().all(|t| adapter_targets.contains(&t.id)) {
+                errors.push(ConfigError::new(
+                    "auto_gate_without_base",
+                    format!(
+                        "alias '{}' is gate=auto but names no base target, so a caller the \
+                         gate gives no adapter would have nothing to be served",
+                        alias.id
+                    ),
+                    position,
+                ));
+                return None;
+            }
+        }
+    }
+    Some(gate)
+}
+
+/// An adapter target is reachable only through a gated alias.
+///
+/// Both ways a target meets an alias are checked: the alias naming it in
+/// `targets=`, and the target naming the alias in `aliases=`. Either one,
+/// ungated, would serve the adapter to a caller nobody asked the gate about.
+fn check_adapter_targets(
+    targets: &BTreeMap<TargetId, Target>,
+    aliases: &BTreeMap<AliasId, Alias>,
+    adapter_targets: &BTreeSet<TargetId>,
+    gates: &BTreeMap<AliasId, AliasGate>,
+    positions: &BTreeMap<TargetId, Position>,
+    errors: &mut Vec<ConfigError>,
+) {
+    // Matches `hypellm_net::lora_gate::is_field`: the gate wire protocol frames
+    // served names in a single space-separated line, so a model outside this
+    // alphabet could never be framed or matched at runtime.
+    let valid_gate_field = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-'))
+    };
+    for id in adapter_targets {
+        let (Some(target), Some(&position)) = (targets.get(id), positions.get(id)) else {
+            continue;
+        };
+        if !valid_gate_field(&target.native_model) {
+            errors.push(ConfigError::new(
+                "invalid_adapter_model",
+                format!(
+                    "target '{id}' is adapter=true, so model '{}' must be 1..=128 ASCII letters, \
+                     digits, '_', ':', '.', or '-' to match the LoRA gate wire format",
+                    target.native_model
+                ),
+                position,
+            ));
+        }
+        for alias in aliases.values() {
+            if alias.permitted_targets.contains(id) && !gates.contains_key(&alias.id) {
+                errors.push(ConfigError::new(
+                    "ungated_adapter",
+                    format!(
+                        "alias '{}' names target '{id}', which is adapter=true, but declares no \
+                         gate; an adapter is served only through a gated alias",
+                        alias.id
+                    ),
+                    position,
+                ));
+            }
+        }
+        for alias in &target.aliases {
+            if !gates.contains_key(alias) {
+                errors.push(ConfigError::new(
+                    "ungated_adapter",
+                    format!(
+                        "target '{id}' is adapter=true and publishes alias '{alias}', which \
+                         declares no gate; an adapter is served only through a gated alias"
+                    ),
+                    position,
+                ));
+            }
+        }
+    }
 }
 
 fn build_machine(f: &Fields<'_>) -> Result<Machine, ConfigError> {
@@ -1886,6 +2129,10 @@ fn build_settings(document: &Document) -> Result<Settings, ConfigError> {
         session_idle_secs: f.u64_field("session_idle_secs", d.session_idle_secs)?,
         session_absolute_secs: f.u64_field("session_absolute_secs", d.session_absolute_secs)?,
         tls_helper_socket: f.opt_str("tls_helper_socket").map(str::to_owned),
+        lora_gate_socket: f.opt_str("lora_gate_socket").map(str::to_owned),
+        lora_gate_timeout_ms: f.u64_field("lora_gate_timeout_ms", d.lora_gate_timeout_ms)?,
+        lora_gate_max_stream_ms: f
+            .u64_field("lora_gate_max_stream_ms", d.lora_gate_max_stream_ms)?,
         state_dir: f.opt_str("state_dir").unwrap_or(&d.state_dir).to_owned(),
         audit_checkpoint_interval: f
             .u64_field("audit_checkpoint_interval", d.audit_checkpoint_interval)?,
@@ -2039,6 +2286,34 @@ fn check_conversation_affinity_settings(settings: &Settings, errors: &mut Vec<Co
                 "conversation_affinity_ttl_ms must be at most \
                  {MAX_CONVERSATION_AFFINITY_TTL_MS}, not {ttl}"
             ),
+            position,
+        ));
+    }
+}
+
+/// The longest `lora_gate_timeout_ms`. Every gated request waits on the gate
+/// before anything else, so this is a floor under every one of their latencies.
+pub const MAX_LORA_GATE_TIMEOUT_MS: u64 = 10_000;
+
+/// Keep the gate's two bounds meaningful: refused rather than clamped, so the
+/// document says what the router does.
+fn check_lora_gate_settings(settings: &Settings, errors: &mut Vec<ConfigError>) {
+    let position = Position { line: 1, column: 1 };
+    let timeout = settings.lora_gate_timeout_ms;
+    if timeout == 0 || timeout > MAX_LORA_GATE_TIMEOUT_MS {
+        errors.push(ConfigError::new(
+            "invalid_lora_gate_settings",
+            format!(
+                "lora_gate_timeout_ms must be between 1 and {MAX_LORA_GATE_TIMEOUT_MS}, not {timeout}"
+            ),
+            position,
+        ));
+    }
+    if settings.lora_gate_max_stream_ms == 0 {
+        errors.push(ConfigError::new(
+            "invalid_lora_gate_settings",
+            "lora_gate_max_stream_ms must be at least 1; it bounds an adapter's answer after \
+             a revocation, and zero would refuse every gated request",
             position,
         ));
     }
@@ -2402,8 +2677,9 @@ fn validate_endpoint(
     Ok(())
 }
 
-fn build_target(f: &Fields<'_>) -> Result<(Target, Position), ConfigError> {
+fn build_target(f: &Fields<'_>) -> Result<(Target, bool, Position), ConfigError> {
     let id = id_field!(f, "id", TargetId)?;
+    let adapter = f.bool_field("adapter", false)?;
     let provider_id = id_field!(f, "provider", ProviderId)?;
 
     let mut operations = Vec::new();
@@ -2588,6 +2864,7 @@ fn build_target(f: &Fields<'_>) -> Result<(Target, Position), ConfigError> {
             max_concurrency: f.u32_field("concurrency", 0)?,
             max_requests_per_second: f.u32_field("rps", 0)?,
         },
+        adapter,
         f.position(),
     ))
 }
@@ -2653,8 +2930,60 @@ fn build_effort_multipliers(
     Ok(multipliers)
 }
 
-fn build_alias(f: &Fields<'_>) -> Result<(Alias, Vec<AliasId>, Position), ConfigError> {
+/// An alias record: the alias, its former names, its gate, and where it was.
+type AliasRecord = (Alias, Vec<AliasId>, Option<AliasGate>, Position);
+
+fn build_alias(f: &Fields<'_>) -> Result<AliasRecord, ConfigError> {
     let id = id_field!(f, "id", AliasId)?;
+    let gate_mode = match f.opt_str("gate") {
+        None => None,
+        Some("auto") => Some(GateMode::Auto),
+        Some("explicit") => Some(GateMode::Explicit),
+        Some(other) => {
+            return Err(f.error(
+                "invalid_gate",
+                format!("alias '{id}': gate must be auto or explicit, found '{other}'"),
+            ));
+        }
+    };
+    let on_error = match (gate_mode, f.opt_str("on_gate_error")) {
+        (None, Some(_)) => {
+            return Err(f.error(
+                "gate_policy_without_gate",
+                format!("alias '{id}' sets on_gate_error but declares no gate"),
+            ));
+        }
+        (_, None | Some("refuse")) if gate_mode == Some(GateMode::Explicit) => {
+            GateErrorPolicy::Refuse
+        }
+        // An explicit alias names an A/B arm. Serving the base model in its
+        // place would mix the arms without anyone being told.
+        (Some(GateMode::Explicit), Some("base")) => {
+            return Err(f.error(
+                "invalid_gate",
+                format!(
+                    "alias '{id}' is gate=explicit, which never falls back to the base model; \
+                     on_gate_error=base is for gate=auto"
+                ),
+            ));
+        }
+        // Auto defaults to the base model: its fallback is always a model the
+        // caller may use, and refusing would tie the alias's availability to
+        // the gate's.
+        (_, None | Some("base")) => GateErrorPolicy::Base,
+        (_, Some("refuse")) => GateErrorPolicy::Refuse,
+        (_, Some(other)) => {
+            return Err(f.error(
+                "invalid_gate",
+                format!("alias '{id}': on_gate_error must be refuse or base, found '{other}'"),
+            ));
+        }
+    };
+    let gate = gate_mode.map(|mode| AliasGate {
+        mode,
+        on_error,
+        adapter: None,
+    });
     let mut formerly = Vec::new();
     for old in f.list_field("formerly") {
         formerly.push(AliasId::new(old).map_err(|e| {
@@ -2706,6 +3035,7 @@ fn build_alias(f: &Fields<'_>) -> Result<(Alias, Vec<AliasId>, Position), Config
             llamacpp_sampling,
         },
         formerly,
+        gate,
         f.position(),
     ))
 }

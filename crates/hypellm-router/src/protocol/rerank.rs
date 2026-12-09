@@ -164,6 +164,7 @@ pub fn parse_rerank_request(
         },
         stream: StreamOptions::default(),
         hints: parse_hints(&value, context)?,
+        delegation: Default::default(),
     })
 }
 

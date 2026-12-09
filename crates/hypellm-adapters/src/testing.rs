@@ -147,6 +147,7 @@ pub fn request_fixture() -> CanonicalRequest {
             include_usage: false,
         },
         hints: RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

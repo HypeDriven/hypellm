@@ -792,6 +792,7 @@ fn probe_credential(
         },
         stream: StreamOptions::default(),
         hints: hypellm_core::canonical::RoutingHints::default(),
+        delegation: Default::default(),
     };
 
     let started = clock.now_millis();

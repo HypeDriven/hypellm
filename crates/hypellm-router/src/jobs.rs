@@ -2029,6 +2029,7 @@ fn resumed_request(marker: &crate::job_resume::Marker, deadline: Deadline) -> Ca
         },
         stream: hypellm_core::canonical::StreamOptions::default(),
         hints: hypellm_core::canonical::RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

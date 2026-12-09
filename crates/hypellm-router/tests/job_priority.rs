@@ -79,6 +79,7 @@ fn request(router: &TestRouter, principal: &str, label: &str, n: u128) -> Canoni
         },
         stream: StreamOptions::default(),
         hints: RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

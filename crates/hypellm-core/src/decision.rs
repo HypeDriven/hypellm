@@ -87,6 +87,9 @@ pub enum ExclusionReason {
     AlreadyAttempted,
     /// No preference or default made this target reachable.
     NotSelectedByAnyBinding,
+    /// The LoRA serving gate did not select this target: an adapter other
+    /// than the one it named, or any adapter when it chose the base model.
+    AdapterNotGranted,
 
     // -- Capability contract, independent of the fleet --------------------
     /// The target does not declare the alias's capability verb.
@@ -163,6 +166,7 @@ impl ExclusionReason {
             Self::FamilyFailoverNotAllowed => "family_failover_not_allowed",
             Self::AlreadyAttempted => "already_attempted",
             Self::NotSelectedByAnyBinding => "not_selected_by_any_binding",
+            Self::AdapterNotGranted => "adapter_not_granted",
             Self::CapabilityUnsupported => "capability_unsupported",
             Self::ReasoningEffortUnsupported => "reasoning_effort_unsupported",
             Self::QualityFloorNotMet => "quality_floor_not_met",
@@ -225,6 +229,7 @@ impl ExclusionReason {
                 | Self::TargetQuarantined
                 | Self::FamilyFailoverNotAllowed
                 | Self::LocalRequired
+                | Self::AdapterNotGranted
                 // An activation the principal may not cause is an
                 // authorization decision, not a capacity one. It has to be a
                 // filter for the same reason every other one is: a permission
@@ -269,6 +274,7 @@ impl ExclusionReason {
             Self::FamilyFailoverNotAllowed,
             Self::AlreadyAttempted,
             Self::NotSelectedByAnyBinding,
+            Self::AdapterNotGranted,
             Self::CapabilityUnsupported,
             Self::ReasoningEffortUnsupported,
             Self::QualityFloorNotMet,

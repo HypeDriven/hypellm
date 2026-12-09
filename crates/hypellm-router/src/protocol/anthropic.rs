@@ -177,6 +177,7 @@ pub fn parse_messages_request(
         // another is a difference no caller can see and every operator has to
         // remember.
         hints: super::openai::parse_hints(&value, context)?,
+        delegation: Default::default(),
     })
 }
 

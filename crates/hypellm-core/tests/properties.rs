@@ -264,6 +264,7 @@ fn request(rng: &mut Rng) -> CanonicalRequest {
         },
         stream: StreamOptions::default(),
         hints: RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

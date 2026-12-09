@@ -96,6 +96,7 @@ fn chat_request(tenant: &TenantId, principal: &PrincipalId) -> CanonicalRequest 
         },
         stream: StreamOptions::default(),
         hints: RoutingHints::default(),
+        delegation: Default::default(),
     }
 }
 

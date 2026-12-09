@@ -1545,6 +1545,7 @@ mod tests {
                 include_usage: false,
             },
             hints: crate::canonical::RoutingHints::default(),
+            delegation: Default::default(),
         }
     }
 

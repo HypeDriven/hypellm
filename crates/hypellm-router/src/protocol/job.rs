@@ -209,6 +209,7 @@ pub fn parse_artifact_request(
         },
         stream: StreamOptions::default(),
         hints: parse_hints(value, context)?,
+        delegation: Default::default(),
     };
     let spec = ArtifactSpec {
         verb,
