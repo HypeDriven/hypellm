@@ -573,6 +573,18 @@ or bad — carries <code>x-request-id</code>, which is the same value.</p>
 <td>Ask for the scope or the grant</td>
 </tr>
 <tr>
+<td>403</td>
+<td><code>adapter_not_authorized</code></td>
+<td>The model names a LoRA adapter you are not entitled to, as decided for this request by the adapter gate</td>
+<td>Use the base model, or ask for the grant. The base model is never served in the adapter's place</td>
+</tr>
+<tr>
+<td>403</td>
+<td><code>adapter_retired</code></td>
+<td>The model names a LoRA adapter that has been retired</td>
+<td>Use a current adapter or the base model</td>
+</tr>
+<tr>
 <td>404</td>
 <td><code>model_not_found</code></td>
 <td>No such alias, or not visible to this key</td>
@@ -601,6 +613,18 @@ or bad — carries <code>x-request-id</code>, which is the same value.</p>
 <td><code>no_eligible_target</code></td>
 <td>No target passed policy, health and capability filters</td>
 <td>See below</td>
+</tr>
+<tr>
+<td>503</td>
+<td><code>adapter_gate_unavailable</code></td>
+<td>The adapter gate could not decide, so no adapter is served</td>
+<td>Honour <code>Retry-After</code></td>
+</tr>
+<tr>
+<td>503</td>
+<td><code>adapter_not_routable</code></td>
+<td>The gate chose an adapter no available target serves</td>
+<td>Honour <code>Retry-After</code>; tell an operator if it persists</td>
 </tr>
 <tr>
 <td>504</td>
@@ -734,6 +758,29 @@ accepted it.</li>
 </ul>
 <p>Prompt content is never configuration. Nothing written in a message can change
 a destination, a credential, or a routing decision.</p>
+<h3 id="lora-adapters">LoRA adapters</h3>
+<p>Some models are served with a LoRA adapter trained on data not everyone may see. An
+operator marks such a model's alias as <em>gated</em>, and the router then asks a separate
+adapter gate, on every request, whether you may be served the adapter. The gate decides
+from who <em>you</em> are, not from the key: a service sending requests for a person passes that
+person's token in one header.</p>
+<pre><code class="language-text">X-SG-On-Behalf-Of: &lt;access token for audience hypellm, scope sg:llm&gt;
+</code></pre>
+<ul>
+<li>The router forwards the token to the gate and nowhere else. It never parses it, logs
+it, or sends it to a model provider. Send it at most once and no longer than
+4,096 bytes; otherwise the request is a <code>400</code>.</li>
+<li>A gated alias in <em>auto</em> mode (an ordinary model name) serves whichever adapter you
+are entitled to, or the base model. You never get an error for lacking an adapter.</li>
+<li>An alias that names one adapter (for example <code>inkling-2-mini-lora-v2</code>) serves that
+adapter or refuses with <code>403 adapter_not_authorized</code>. It never answers with the base
+model, so an A/B comparison never mixes its arms without telling you. Such aliases are
+not listed by <code>/v1/models</code> or <code>/v1/model-availability</code>.</li>
+<li>Entitlement is checked when the request is admitted, so a revoked grant takes effect
+on the next request, including the next turn of the same conversation. A response
+served by an adapter is also cut off at the operator's ceiling
+(<code>lora_gate_max_stream_ms</code>, 15 minutes by default).</li>
+</ul>
 <hr />
 <h2 id="long-running-work-v1jobs">Long-running work: <code>/v1/jobs</code></h2>
 <p>First-party, not OpenAI-compatible, and announced as such because no

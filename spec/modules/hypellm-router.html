@@ -295,6 +295,16 @@ process that runs <code>ssh</code> and <code>docker</code> is <code>agent/</code
 <h2 id="threat-notes">Threat notes</h2>
 <p>These are the threats specific to what this code does, not the generic list.</p>
 <ul>
+<li><strong>LoRA adapters served past the gate.</strong> <code>lora_gate</code> asks the gate only after
+routing has found the alias servable to the caller, then narrows the ranked candidates
+to what it allowed, after scoring, so conversation affinity and failover act only within
+that set. Every failure to decide serves no adapter. The delegated token
+(<code>X-SG-On-Behalf-Of</code>) is a <code>canonical::Delegation</code>: redacting <code>Debug</code>, shared rather than
+copied on clone, read only by the gate client; adapters build upstream headers from nothing,
+so it reaches no provider. An adapter's answer is cut at <code>lora_gate_max_stream_ms</code>, gate
+refusals never enter recovery wait, and admin credential probes skip adapter targets.
+<code>tests/lora_gate.rs</code> drives each of these end to end against a stub gate on a real
+socket, and each test was checked to fail with the property removed.</li>
 <li><strong>Identity and group membership.</strong> <code>routes::groups_for</code> derives membership
 only from configured groups in the authenticated principal's tenant. Request
 bodies and identity-provider group claims cannot add memberships.</li>

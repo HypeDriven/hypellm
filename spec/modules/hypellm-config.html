@@ -347,6 +347,17 @@ says what the router does.</p>
 above <code>MAX_CONVERSATION_AFFINITY_ENTRIES</code> (1,000,000) and
 <code>conversation_affinity_ttl_ms</code> above <code>MAX_CONVERSATION_AFFINITY_TTL_MS</code> (one day)
 (<code>invalid_conversation_affinity</code>), since the table is router memory requests fill.</p>
+<p><code>check_lora_gate_settings</code> refuses <code>lora_gate_timeout_ms</code> of 0 or above
+<code>MAX_LORA_GATE_TIMEOUT_MS</code> (10,000), and <code>lora_gate_max_stream_ms</code> of 0
+(<code>invalid_lora_gate_settings</code>). <code>check_gate</code> and <code>check_adapter_targets</code> keep an
+<code>adapter=true</code> target off every ungated path: an alias naming it in <code>targets=</code>, or a
+target publishing an alias in <code>aliases=</code>, without <code>gate=</code> is <code>ungated_adapter</code>. An
+explicit alias must name only adapter targets serving one model
+(<code>explicit_gate_base_target</code>, <code>explicit_gate_models</code>) and may not fall back
+(<code>on_gate_error=base</code> is <code>invalid_gate</code>); an auto alias needs a base target
+(<code>auto_gate_without_base</code>); any gate needs <code>lora_gate_socket</code>
+(<code>gate_without_socket</code>); and every <code>adapter=true</code> target's <code>model</code> must fit the
+gate wire alphabet (<code>invalid_adapter_model</code>). Tested in <code>tests/lora_gate.rs</code>.</p>
 <h2 id="fuzz-targets">Fuzz targets</h2>
 <p><code>tests/fuzz.rs</code> — eight targets, run by <code>cargo test -p hypellm-config</code>. The
 engine is <code>hypellm-test-corpus::fuzz</code>; there is no <code>fuzz/</code> directory and no

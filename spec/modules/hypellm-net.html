@@ -144,6 +144,11 @@ things:</p>
 <td>4, 9.1</td>
 </tr>
 <tr>
+<td>Client for the LoRA serving gate (<code>lora-gate</code>): one length-framed <code>GATE</code> line out, one bounded reply line back, a fresh connection per request. Nothing it returns is an adapter unless the gate wrote <code>ADAPTER</code>, and for an explicit alias only the adapter that alias names</td>
+<td><code>lora_gate</code></td>
+<td>Extension (orchestration of LoRA serving, services <code>SERVING_GATE.md</code>)</td>
+</tr>
+<tr>
 <td>Client for the fleet agent, including the <code>ENROLL</code> offer on a connection of its own (<code>FleetAgentClient::enroll</code>), which proceeds when the digests disagree and sends nothing after it, and <code>FleetSession::copy</code>, whose one non-identifier field is a validated <code>ImageId</code></td>
 <td><code>fleet</code></td>
 <td>26.2, 26.8, 26.12</td>
@@ -362,6 +367,21 @@ socket path, or a pool key.</p>
 <td><code>helper::MAX_TOKEN_BYTES</code>, checked before any socket is opened</td>
 </tr>
 <tr>
+<td>Delegated token sent to the LoRA gate</td>
+<td>4 KiB</td>
+<td><code>lora_gate::MAX_TOKEN_BYTES</code>; the router refuses a larger <code>X-SG-On-Behalf-Of</code> with <code>400</code> before the gate is asked</td>
+</tr>
+<tr>
+<td>LoRA gate reply line</td>
+<td>512 bytes, assembled across reads; bytes after the newline are a violation</td>
+<td><code>lora_gate::MAX_REPLY_BYTES</code> → <code>ReplyTooLarge</code></td>
+</tr>
+<tr>
+<td>LoRA gate exchange</td>
+<td><code>settings lora_gate_timeout_ms</code> (1–10,000 ms), connect to reply</td>
+<td><code>GateClient::decide</code>, one deadline across connect, write and every read</td>
+</tr>
+<tr>
 <td>Helper-supplied error code</td>
 <td>64 chars, <code>[A-Za-z0-9_-]</code></td>
 <td><code>helper::sanitize_code</code></td>
@@ -535,7 +555,21 @@ fault and watching it fail:</p>
 <code>Resolver</code> / <code>Resolve</code> / <code>StaticResolver</code> / <code>SystemResolver</code>,
 <code>PinnedDestination</code> / <code>DestinationAddress</code> / <code>Dialer</code> / <code>Transport</code> /
 <code>EgressError</code>, <code>UpstreamConnection</code> / <code>UpstreamError</code>, <code>ConnectionPool</code> /
-<code>PoolConfig</code> / <code>pool_key</code>, and <code>TlsHelper</code> / <code>VerifierClient</code> / <code>HelperError</code>.</p>
+<code>PoolConfig</code> / <code>pool_key</code>, <code>TlsHelper</code> / <code>VerifierClient</code> / <code>HelperError</code>, and
+<code>lora_gate::GateClient</code> / <code>GateMode</code> / <code>GateReply</code> / <code>GateError</code>.</p>
+<p>The LoRA gate protocol:</p>
+<pre><code class="language-text">→ GATE &lt;principal&gt; &lt;alias&gt; &lt;mode&gt; &lt;token-length&gt;\n&lt;token bytes&gt;
+      mode = auto | adapter:&lt;served-name&gt;
+← ADAPTER &lt;adapter-id&gt; &lt;served-name&gt; &lt;decision-id&gt;\n
+← BASE &lt;reason&gt; &lt;decision-id&gt;\n          (auto only; a violation for an explicit adapter)
+← DENY &lt;reason&gt; &lt;decision-id&gt;\n
+← ERR &lt;code&gt;\n
+</code></pre>
+<p>Every field is <code>[A-Za-z0-9_:.-]</code>, at most 128 bytes; a request field outside it is
+never sent, and a reply field outside it is a violation. The gate's unit tests cover framing
+(a token carrying a newline and a second verb stays one frame), a reply split across reads,
+an oversized reply, a missing or silent gate, and each malformed reply. There is no
+<code>tests/fuzz.rs</code> target for this protocol yet.</p>
 <p>The narrowness is the point. There is no function taking a URL, no redirect
 follower, no retry loop, and no proxy support; the only production path to a
 dialable <code>PinnedDestination</code> is <code>Resolver::resolve</code>. Widening any of those, or

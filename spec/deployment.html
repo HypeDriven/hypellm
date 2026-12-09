@@ -1358,6 +1358,21 @@ long and for how many conversations the router remembers which target served the
 named by <code>hypellm_routing.conversation_id</code>, or recognised by their opening
 messages when a harness sends none. Zero in either switches affinity off. Both
 apply on reload. See <a href="deferred-issues.html#conversation-affinity-is-per-router-and-best-effort">current limitations</a>.</li>
+<li><code>settings lora_gate_socket</code>, <code>lora_gate_timeout_ms</code> (default 1,000; 1 to 10,000)
+and <code>lora_gate_max_stream_ms</code> (default 900,000; at least 1) configure the LoRA serving
+gate: a local helper on a Unix socket that decides, per request, whether the caller may be
+served an adapter. The router holds none of its secrets and caches none of its decisions.
+A target whose upstream model is an adapter is declared <code>adapter=true</code>; an alias that
+may serve one declares <code>gate=auto</code> (the gate picks an adapter or the base model;
+<code>on_gate_error=base</code> by default, or <code>refuse</code>) or <code>gate=explicit</code> (all of its
+targets serve one adapter, which the gate must name; a denial or a gate failure refuses).
+<code>--check</code> refuses an adapter reachable through an ungated alias, an explicit alias
+with a base target or two adapter models, an auto alias with no base target, and a gate
+with no socket. The gate's reply chooses the adapter only by its served name, which must
+equal the target's <code>model</code>. The protocol and the decision table are in
+<a href="modules/hypellm-net.html">hypellm-net</a>. Every Spark serving an adapter must
+admit only the router (bearer and firewall), or the adapter can be named directly.
+See <a href="deferred-issues.html#lora-adapter-gate-helper-not-deployed">current limitations</a>.</li>
 <li><code>settings target_probe_interval_ms</code> (default 10,000; 0 switches it off; otherwise at
 least 1,000) and <code>target_probe_timeout_ms</code> (default 2,000; 1 to 10,000 and below the
 interval) drive the liveness probe. One thread asks every llama.cpp and SemIf endpoint
