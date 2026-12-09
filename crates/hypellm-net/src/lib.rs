@@ -41,6 +41,7 @@ pub mod fleet;
 pub mod fleet_sim;
 pub mod egress;
 pub mod helper;
+pub mod lora_gate;
 pub mod pool;
 
 pub use client::{UpstreamConnection, UpstreamError};
