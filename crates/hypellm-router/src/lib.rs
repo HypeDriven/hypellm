@@ -55,6 +55,7 @@ pub mod fleet;
 pub mod job_exchange;
 pub mod job_resume;
 pub mod jobs;
+pub mod lora_gate;
 pub mod hardening;
 pub mod pipeline;
 pub mod probe;

@@ -741,6 +741,10 @@ fn probe_credential(
                 .is_some_and(|p| p.credential_ref.as_ref() == Some(reference))
         })
         .filter(|target| target.admin_state == hypellm_core::target::AdminState::Enabled)
+        // Adapter targets are reachable only after consulting the LoRA serving
+        // gate; a credential probe carries no delegated token and must never
+        // invoke one directly.
+        .filter(|target| !config.adapter_targets.contains(&target.id))
         .collect();
     candidates.sort_by_key(|t| (t.cost_class.0, t.id.as_str().to_owned()));
 

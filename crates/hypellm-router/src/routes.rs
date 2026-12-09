@@ -80,6 +80,33 @@ fn prefers_async(head: &RequestHead) -> bool {
     })
 }
 
+/// The delegated end-user token a caller sent for the LoRA serving gate.
+///
+/// Carried to the gate and nowhere else: adapters build upstream headers from
+/// nothing, so no client header is ever forwarded, and the token is never
+/// logged. Refused when repeated, because two tokens would leave it to the
+/// router to pick whose authority a request carries, and when larger than the
+/// gate accepts, so an oversized one fails here rather than as a gate outage.
+fn delegation(head: &RequestHead) -> Result<hypellm_core::canonical::Delegation, RouterError> {
+    const HEADER: &str = "x-sg-on-behalf-of";
+    match head.headers.count(HEADER) {
+        0 => Ok(hypellm_core::canonical::Delegation::default()),
+        1 => {
+            let token = head.headers.get(HEADER).unwrap_or_default().trim();
+            if token.len() > hypellm_net::lora_gate::MAX_TOKEN_BYTES {
+                return Err(RouterError::invalid_request(&format!(
+                    "X-SG-On-Behalf-Of is longer than {} bytes",
+                    hypellm_net::lora_gate::MAX_TOKEN_BYTES
+                )));
+            }
+            Ok(hypellm_core::canonical::Delegation::new(token.as_bytes().to_vec()))
+        }
+        _ => Err(RouterError::invalid_request(
+            "X-SG-On-Behalf-Of may be sent at most once",
+        )),
+    }
+}
+
 /// Route a retired alias name (`alias … formerly=`) as the alias that
 /// replaced it. Done once, straight after parsing, so authorization, routing,
 /// usage and logs all see the current name and never the retired one.
@@ -359,6 +386,10 @@ impl InferenceHandler {
             }
             Err(error) => return respond_error(writer, &error, Some(request_id), protocol),
         };
+        match delegation(head) {
+            Ok(token) => request.delegation = token,
+            Err(error) => return respond_error(writer, &error, Some(request_id), protocol),
+        }
 
         // After parsing, before routing: the count and size bounds are a
         // property of the request rather than of the dialect it arrived in, so
@@ -550,6 +581,10 @@ impl InferenceHandler {
             Ok(request) => request,
             Err(error) => return respond_error(writer, &error, Some(request_id), protocol),
         };
+        match delegation(head) {
+            Ok(token) => request.delegation = token,
+            Err(error) => return respond_error(writer, &error, Some(request_id), protocol),
+        }
         request.operation = Operation::Chat;
         redirect_alias(&config, &mut request);
         allow_recovery(&config, &mut request);
@@ -1620,7 +1655,21 @@ fn list_models(
     // alias the caller's fleet grants put out of reach on every slave is not
     // one they are authorized to be served by, and neither is one the key it
     // asked with is narrowed away from.
-    let visible = config.snapshot.servable_aliases(&context, Operation::Chat);
+    //
+    // An explicit adapter alias is listed nowhere: whether this caller may be
+    // served it is the LoRA serving gate's decision, made per request with the
+    // caller's delegated token, and a listing has neither.
+    let visible: Vec<_> = config
+        .snapshot
+        .servable_aliases(&context, Operation::Chat)
+        .into_iter()
+        .filter(|alias| {
+            config
+                .gates
+                .get(&alias.id)
+                .is_none_or(|gate| gate.mode != hypellm_config::GateMode::Explicit)
+        })
+        .collect();
     let (payload, no_store) = match list {
         ModelList::Catalog => {
             let entries: Vec<_> = visible
@@ -1644,6 +1693,9 @@ fn list_models(
                         .snapshot
                         .chat_discovery_targets(&context, alias)
                         .into_iter()
+                        // An auto alias's adapters are not everyone's, so its
+                        // availability is its base model's.
+                        .filter(|target| !config.adapter_targets.contains(&target.id))
                         .map(|target| {
                             model_target_availability(
                                 state.health.as_ref(),

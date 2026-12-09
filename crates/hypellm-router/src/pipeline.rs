@@ -477,6 +477,10 @@ pub(crate) fn awaits_recovery(outcome: &Outcome) -> bool {
                     | ErrorCode::RateLimited
                     | ErrorCode::InvalidRequest
                     | ErrorCode::Unauthenticated
+                    | ErrorCode::AdapterNotAuthorized
+                    | ErrorCode::AdapterRetired
+                    | ErrorCode::AdapterGateUnavailable
+                    | ErrorCode::AdapterNotRoutable
             )
         })
     {
@@ -1126,7 +1130,7 @@ fn execute_once(
     let live = crate::fleet::FleetAwareLiveState::new(state.health.as_ref(), &fleet_view)
         .with_conversation_target(conversation_target.as_ref())
         .with_admission(&state.admission);
-    let route = snapshot.route(&context, request, &live);
+    let mut route = snapshot.route(&context, request, &live);
 
     let mut trace = DecisionTrace {
         request_id: request.request_id,
@@ -1149,6 +1153,51 @@ fn execute_once(
         };
     }
 
+    // The LoRA serving gate, asked only once routing has found the alias
+    // servable to this caller. What it allows narrows the ranked list here,
+    // after scoring, so neither conversation affinity nor failover below can
+    // reach a target it did not allow (`crate::lora_gate`).
+    let allowed = match crate::lora_gate::consult(state, config, request) {
+        Ok(allowed) => allowed,
+        Err(error) => {
+            return Outcome {
+                error: Some(error),
+                trace,
+                summary: None,
+                saw_output: false,
+                recovery_waited: false,
+            };
+        }
+    };
+    if let Some(allowed) = &allowed {
+        let narrowed = crate::lora_gate::narrow(
+            config,
+            allowed,
+            &mut route.candidates,
+            &mut route.exclusions,
+        );
+        trace.candidates.clone_from(&route.candidates);
+        trace.exclusions.clone_from(&route.exclusions);
+        if let Err(error) = narrowed {
+            return Outcome {
+                error: Some(error),
+                trace,
+                summary: None,
+                saw_output: false,
+                recovery_waited: false,
+            };
+        }
+        if route.candidates.is_empty() {
+            return Outcome {
+                error: Some(no_candidate_error(&route.exclusions, snapshot, request)),
+                trace,
+                summary: None,
+                saw_output: false,
+                recovery_waited: false,
+            };
+        }
+    }
+
     let idempotent = request.hints.idempotency_key.is_some();
     let max_attempts = config.settings.max_attempts.max(1);
     let retry_budget = Deadline::after(
@@ -1156,6 +1205,16 @@ fn execute_once(
         Duration::from_millis(config.settings.retry_budget_ms),
     );
     let overall = request.limits.deadline.min(retry_budget);
+    // An adapter's answer is bounded besides: a grant revoked after admission
+    // keeps it at most this long (`settings lora_gate_max_stream_ms`).
+    let overall = if matches!(allowed, Some(crate::lora_gate::Allowed::Adapter(_))) {
+        overall.min(Deadline::after(
+            clock,
+            Duration::from_millis(config.settings.lora_gate_max_stream_ms),
+        ))
+    } else {
+        overall
+    };
     let queue_timeout_ms = config.settings.queue_timeout_ms;
 
     let mut last_failure: Option<AttemptFailure> = None;
