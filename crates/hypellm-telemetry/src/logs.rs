@@ -100,6 +100,8 @@ pub enum Field {
     InputTokens,
     /// Output tokens.
     OutputTokens,
+    /// Input tokens the provider reported as served from its prompt cache.
+    CachedInputTokens,
     /// The active configuration digest, truncated.
     ConfigDigest,
     /// Number of attempts made.
@@ -175,6 +177,7 @@ impl Field {
             Self::TotalMs => "total_ms",
             Self::InputTokens => "input_tokens",
             Self::OutputTokens => "output_tokens",
+            Self::CachedInputTokens => "cached_input_tokens",
             Self::ConfigDigest => "config_digest",
             Self::Attempts => "attempts",
             Self::Reason => "reason",
@@ -223,6 +226,7 @@ impl Field {
             Self::TotalMs,
             Self::InputTokens,
             Self::OutputTokens,
+            Self::CachedInputTokens,
             Self::ConfigDigest,
             Self::Attempts,
             Self::Reason,

@@ -2271,8 +2271,24 @@ pub fn record_completion(
             .int_field(
                 hypellm_telemetry::Field::OutputTokens,
                 summary.usage.output_tokens,
+            )
+            .int_field(
+                hypellm_telemetry::Field::CachedInputTokens,
+                summary.usage.cached_input_tokens,
             ),
         None => event,
+    };
+    // Time to the first streamed event: prompt processing plus queueing, the
+    // half of latency that output tokens per second cannot show. Unstreamed,
+    // the first byte is the whole response, so it is not logged as if it were.
+    let event = match &outcome.summary {
+        Some(summary) if outcome.is_success() && request.stream.enabled => {
+            match summary.first_byte_millis {
+                Some(first) => event.int_field(hypellm_telemetry::Field::FirstByteMs, first),
+                None => event,
+            }
+        }
+        _ => event,
     };
     let event = match outcome.trace.attempts.last() {
         Some(attempt) if !outcome.is_success() => with_failed_attempt(event, attempt),
