@@ -1868,6 +1868,14 @@ fn restore_keys(recovery: &hypellm_store::Recovery, keys: &KeyStore) -> Restored
                     None => counts.unreadable = counts.unreadable.saturating_add(1),
                 }
             }
+            RecordKind::ApiKeyScopes => {
+                match hypellm_auth::ScopesChange::from_payload(&frame.payload) {
+                    Some(change) => {
+                        keys.set_scopes(&change.id, change.scopes);
+                    }
+                    None => counts.unreadable = counts.unreadable.saturating_add(1),
+                }
+            }
             _ => {}
         }
     }

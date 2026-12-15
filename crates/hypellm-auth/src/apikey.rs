@@ -234,6 +234,47 @@ pub struct ExpiryChange {
     pub expires_at_millis: Option<u64>,
 }
 
+/// A change to one API key's scopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopesChange {
+    /// The key whose scopes changed.
+    pub id: KeyId,
+    /// The replacement scopes.
+    pub scopes: Vec<Scope>,
+}
+
+impl ScopesChange {
+    /// Encode for the durable log.
+    #[must_use]
+    pub fn to_payload(&self) -> Vec<u8> {
+        let mut object = wire_json::Object::new();
+        object.push("id", wire_json::Value::from(self.id.as_str()));
+        let scopes = self
+            .scopes
+            .iter()
+            .map(|s| wire_json::Value::from(s.as_str()))
+            .collect();
+        object.push("scopes", wire_json::Value::Array(scopes));
+        wire_json::to_string(&wire_json::Value::Object(object)).into_bytes()
+    }
+
+    /// Decode a change recovered from the durable log.
+    #[must_use]
+    pub fn from_payload(payload: &[u8]) -> Option<Self> {
+        let value = wire_json::parse(payload, &wire_json::Limits::SMALL).ok()?;
+        let arr = value.get("scopes")?.as_array()?;
+        let mut scopes = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item.as_str()?;
+            scopes.push(Scope::parse(s)?);
+        }
+        Some(Self {
+            id: KeyId::new(value.get("id")?.as_str()?).ok()?,
+            scopes,
+        })
+    }
+}
+
 impl ExpiryChange {
     /// Encode for the durable log.
     #[must_use]
@@ -732,6 +773,23 @@ impl KeyStore {
             Ok(mut map) => match map.get_mut(id) {
                 Some(record) => {
                     record.restrictions = restrictions;
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Replace a key's scopes whole.
+    ///
+    /// Touches the scopes alone, so a revoked key stays revoked. Returns
+    /// whether the key exists.
+    pub fn set_scopes(&self, id: &KeyId, scopes: Vec<Scope>) -> bool {
+        match self.records.write() {
+            Ok(mut map) => match map.get_mut(id) {
+                Some(record) => {
+                    record.scopes = scopes;
                     true
                 }
                 None => false,

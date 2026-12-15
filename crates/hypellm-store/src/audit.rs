@@ -46,6 +46,7 @@ pub enum AuditAction {
     KeyRevoked,
     /// A router API key's expiry was changed or removed.
     KeyExpiryChanged,
+    KeyScopesChanged,
     /// A router API key's restrictions were changed or lifted.
     KeyRestrictionsChanged,
     /// A key's token limit or payment override was set (specification 12.3).
@@ -170,6 +171,7 @@ impl AuditAction {
             Self::KeyCreated => "key_created",
             Self::KeyRevoked => "key_revoked",
             Self::KeyExpiryChanged => "key_expiry_changed",
+            Self::KeyScopesChanged => "key_scopes_changed",
             Self::KeyRestrictionsChanged => "key_restrictions_changed",
             Self::KeyBudgetSet => "key_budget_set",
             Self::KeyBudgetCredited => "key_budget_credited",
@@ -234,6 +236,7 @@ impl AuditAction {
             Self::KeyCreated,
             Self::KeyRevoked,
             Self::KeyExpiryChanged,
+            Self::KeyScopesChanged,
             Self::KeyRestrictionsChanged,
             Self::KeyBudgetSet,
             Self::KeyBudgetCredited,

@@ -1638,6 +1638,10 @@ impl AdminApi {
                 let id = expiry_route(path).unwrap_or_default();
                 self.set_key_expiry(request, session, id)
             }
+            (Method::Put, _) if scopes_route(path).is_some() => {
+                let id = scopes_route(path).unwrap_or_default();
+                self.set_key_scopes(request, session, id)
+            }
             (Method::Get, _) if restrictions_route(path).is_some() => {
                 let id = restrictions_route(path).unwrap_or_default();
                 self.key_restrictions(session, id)
@@ -5605,6 +5609,80 @@ impl AdminApi {
         Ok(response)
     }
 
+    /// `PUT /admin/v1/keys/{id}/scopes`: replace a key's scopes.
+    /// The body is `{"scopes": ["inference", ...]}`.
+    fn set_key_scopes(
+        &self,
+        request: &AdminRequest<'_>,
+        session: &Session,
+        raw_id: &str,
+    ) -> Result<ApiResponse, ApiError> {
+        let (key_id, record) = self.managed_key(session, raw_id)?;
+        if_match_satisfied(request.if_match(), &key_etag(&record))?;
+
+        if record.revoked {
+            return Err(ApiError::new(
+                ApiErrorCode::Conflict,
+                "the key is revoked; a revoked key's scopes cannot be changed",
+            ));
+        }
+
+        let body = request.json(&Limits::SMALL)?;
+        let scopes = parse_scopes(&body)?;
+        self.refuse_widened_management_key(session, &record.principal, &scopes)?;
+
+        let describe = |s: &[hypellm_auth::Scope]| {
+            s.iter()
+                .map(|scope| scope.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let wall = self.state.clock.wall_millis();
+        let event = AuditEvent::new(
+            wall,
+            session.principal.as_str(),
+            AuditAction::KeyScopesChanged,
+        )
+        .with_object(key_id.as_str())
+        .with_tenant(session.tenant.as_str())
+        .with_request_id(request.request_id.as_str())
+        .with_reason(&format!(
+            "scopes [{}] -> [{}]",
+            describe(&record.scopes),
+            describe(&scopes)
+        ));
+        self.record_audit(event.clone())?;
+
+        let change = hypellm_auth::ScopesChange {
+            id: key_id.clone(),
+            scopes: scopes.clone(),
+        };
+        if self
+            .state
+            .store
+            .append(hypellm_store::RecordKind::ApiKeyScopes, &change.to_payload())
+            .is_err()
+        {
+            self.record_abandoned(event, "the scopes change could not be written durably");
+            return Err(ApiError::new(
+                ApiErrorCode::InternalFault,
+                "the scopes change could not be recorded durably and was not applied",
+            ));
+        }
+        self.state.keys.set_scopes(&key_id, scopes);
+
+        let updated = self
+            .state
+            .keys
+            .get(&key_id)
+            .ok_or_else(|| ApiError::not_found("key"))?;
+        let mut response = ApiResponse::ok(
+            &self.key_value(&updated, self.tenant_payment(&session.tenant).as_ref()),
+        );
+        response.etag = Some(key_etag(&updated));
+        Ok(response)
+    }
+
     /// Resolve a key the caller may manage, in the caller's tenant.
     fn managed_key(
         &self,
@@ -8370,6 +8448,40 @@ fn expiry_route(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/') && id.len() <= 256).then_some(id)
 }
 
+fn scopes_route(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/admin/v1/keys/")?.strip_suffix("/scopes")?;
+    (!id.is_empty() && !id.contains('/') && id.len() <= 256).then_some(id)
+}
+
+fn parse_scopes(body: &Value) -> Result<Vec<hypellm_auth::Scope>, ApiError> {
+    let mut scopes = Vec::new();
+    for raw in body.opt_field_array("scopes").ok().flatten().unwrap_or(&[]) {
+        let text = raw.as_str().unwrap_or("");
+        let scope = hypellm_auth::Scope::parse(text).ok_or_else(|| {
+            let _ = text;
+            ApiError::new(
+                ApiErrorCode::InvalidRequest,
+                format!(
+                    "unknown scope; expected one of {}",
+                    hypellm_auth::Scope::all()
+                        .iter()
+                        .map(|scope| scope.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+        })?;
+        scopes.push(scope);
+    }
+    if scopes.is_empty() {
+        return Err(ApiError::new(
+            ApiErrorCode::InvalidRequest,
+            "a key requires at least one scope",
+        ));
+    }
+    Ok(scopes)
+}
+
 fn restrictions_route(path: &str) -> Option<&str> {
     let id = path.strip_prefix("/admin/v1/keys/")?.strip_suffix("/restrictions")?;
     (!id.is_empty() && !id.contains('/') && id.len() <= 256).then_some(id)
@@ -8388,6 +8500,16 @@ fn key_etag(record: &hypellm_auth::KeyRecord) -> String {
     object.push(
         "expires_at",
         record.expires_at_millis.map_or(Value::Null, Value::from),
+    );
+    object.push(
+        "scopes",
+        Value::Array(
+            record
+                .scopes
+                .iter()
+                .map(|s| Value::from(s.as_str()))
+                .collect(),
+        ),
     );
     object.push("revoked", Value::from(record.revoked));
     object.push("restrictions", restrictions_value(&record.restrictions));

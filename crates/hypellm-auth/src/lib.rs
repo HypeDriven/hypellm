@@ -46,7 +46,7 @@ pub mod peer;
 pub mod session;
 
 pub use apikey::{
-    ExpiryChange, KeyRecord, KeyRejection, KeyStore, NewKey, RestrictionChange, Scope,
+    ExpiryChange, KeyRecord, KeyRejection, KeyStore, NewKey, RestrictionChange, Scope, ScopesChange,
     SourceRestriction,
 };
 pub use oidc::{IdTokenClaims, OidcConfig, OidcError, TokenVerifier, TransactionStore};

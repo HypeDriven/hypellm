@@ -135,6 +135,10 @@ pub enum RecordKind {
     /// whole. Applied in sequence on replay, and not a re-appended key record,
     /// for the reason [`Self::ApiKeyExpiry`] is not.
     ApiKeyRestriction,
+    /// A change to one API key's scopes, replacing the previous ones whole.
+    /// Applied in sequence on replay, and not a re-appended key record,
+    /// for the reason [`Self::ApiKeyExpiry`] is not.
+    ApiKeyScopes,
     /// An unrecognised kind, preserved so that a newer writer's records survive
     /// a rollback to an older reader rather than being dropped.
     Unknown(u16),
@@ -165,6 +169,7 @@ impl RecordKind {
             Self::ArtifactChecksum => 18,
             Self::ApiKeyExpiry => 19,
             Self::ApiKeyRestriction => 20,
+            Self::ApiKeyScopes => 21,
             Self::Unknown(v) => v,
         }
     }
@@ -193,6 +198,7 @@ impl RecordKind {
             18 => Self::ArtifactChecksum,
             19 => Self::ApiKeyExpiry,
             20 => Self::ApiKeyRestriction,
+            21 => Self::ApiKeyScopes,
             other => Self::Unknown(other),
         }
     }
@@ -252,6 +258,7 @@ impl RecordKind {
                 // unprotected record could be appended on disk to un-narrow a
                 // key somebody narrowed deliberately.
                 | Self::ApiKeyRestriction
+                | Self::ApiKeyScopes
         )
     }
 
@@ -279,6 +286,7 @@ impl RecordKind {
             Self::ArtifactChecksum => "artifact_checksum",
             Self::ApiKeyExpiry => "api_key_expiry",
             Self::ApiKeyRestriction => "api_key_restriction",
+            Self::ApiKeyScopes => "api_key_scopes",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -307,6 +315,7 @@ impl RecordKind {
             Self::ArtifactChecksum,
             Self::ApiKeyExpiry,
             Self::ApiKeyRestriction,
+            Self::ApiKeyScopes,
         ]
     }
 }
@@ -777,6 +786,7 @@ mod tests {
             RecordKind::ApiKeyRevocation,
             RecordKind::ApiKeyExpiry,
             RecordKind::ApiKeyRestriction,
+            RecordKind::ApiKeyScopes,
             RecordKind::CredentialMeta,
             RecordKind::Session,
             RecordKind::KeyBudget,

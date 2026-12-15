@@ -250,6 +250,7 @@ export async function mount(container, ctx) {
         columns: columns(
           askRevoke,
           askExpiry,
+          askScopes,
           askAccess,
           ctx.can('manage_key_budgets') ? askBudget : null,
         ),
@@ -294,6 +295,31 @@ export async function mount(container, ctx) {
    * @param {object} row
    * @param {HTMLElement} trigger The button that opened the editor.
    */
+  function askScopes(row, trigger) {
+    const close = () => {
+      replace(confirmRegion, []);
+      if (trigger.isConnected) {
+        trigger.focus();
+      }
+    };
+    replace(
+      confirmRegion,
+      scopesEditor(ctx, row, {
+        onClose: close,
+        onChanged: async () => {
+          if (state.disposed) {
+            return;
+          }
+          replace(confirmRegion, []);
+          if (refreshButton.isConnected) {
+            refreshButton.focus();
+          }
+          await refresh();
+        },
+      }),
+    );
+  }
+
   function askExpiry(row, trigger) {
     const close = () => {
       replace(confirmRegion, []);
@@ -714,6 +740,75 @@ function utcDay(millis) {
  * @param {{onClose: () => void, onChanged: () => Promise<void>}} handlers
  * @returns {HTMLElement}
  */
+function scopesEditor(ctx, row, { onClose, onChanged }) {
+  const current = new Set(Array.isArray(row.scopes) ? row.scopes.map(String) : []);
+  const boxes = new Map();
+  const status = el('div', { class: 'form-error', role: 'alert' });
+
+  const scopeItems = SCOPES.map((scope) => {
+    const id = `edit-scope-${scope.name}`;
+    const input = el('input', {
+      type: 'checkbox',
+      id,
+      checked: current.has(scope.name),
+    });
+    boxes.set(scope.name, input);
+    return el('label', { class: 'check-row', for: id }, [
+      input,
+      el('span', { class: 'check-label' }, [
+        el('strong', { text: scope.name }),
+        el('span', { class: 'muted', text: ` \u2014 ${scope.description}` }),
+      ]),
+    ]);
+  });
+
+  const save = actionButton(
+    'Save permissions',
+    async () => {
+      status.textContent = '';
+      const scopes = SCOPES.map((s) => s.name).filter((name) => boxes.get(name)?.checked);
+      if (scopes.length === 0) {
+        status.textContent = 'Select at least one permission.';
+        boxes.get(SCOPES[0].name)?.focus();
+        return;
+      }
+      try {
+        await ctx.api.put(`/keys/${encodeURIComponent(row.id)}/scopes`, { scopes }, row.etag);
+      } catch (error) {
+        if (error instanceof ApiError && error.needsReauthentication) {
+          status.textContent =
+            'Changing permissions needs a recent sign-in. Sign out and back in, then try again \u2014 nothing was changed.';
+          return;
+        }
+        if (error instanceof ApiError && error.status === 412) {
+          status.textContent =
+            'The key changed while this editor was open, so nothing was applied. Close it and reopen from the refreshed list.';
+          return;
+        }
+        if (error instanceof ApiError && [400, 403, 409, 428].includes(error.status)) {
+          status.textContent = `${error.message}. Nothing was changed.`;
+          return;
+        }
+        throw error;
+      }
+      ctx.notify('ok', `Updated permissions for key ${row.id}.`);
+      await onChanged();
+    },
+    { busyLabel: 'Saving\u2026' },
+  );
+
+  return panel({
+    title: `Permissions \u2014 key ${row.id}`,
+    note: `Choose the permissions for key ${row.id} (${row.principal || 'unknown'}).`,
+    actions: [actionButton('Close', onClose, { tone: 'quiet' })],
+    content: [
+      el('div', { class: 'stack-tight' }, scopeItems),
+      status,
+      buttonRow([save, actionButton('Cancel', onClose, { tone: 'quiet' })]),
+    ],
+  });
+}
+
 function expiryEditor(ctx, row, { onClose, onChanged }) {
   const capped = Boolean(ctx.session && ctx.session.keys_capped_to_session);
   const current = typeof row.expires_at === 'number' ? row.expires_at : null;
@@ -1172,7 +1267,7 @@ function sharedPrincipalNote(count, tail) {
  *   shows them and offers no editor.
  * @returns {object[]}
  */
-function columns(onRevoke, onExpiry, onAccess, onBudget) {
+function columns(onRevoke, onExpiry, onScopes, onAccess, onBudget) {
   return [
     {
       label: 'Key id',
@@ -1233,6 +1328,13 @@ function columns(onRevoke, onExpiry, onAccess, onBudget) {
           },
           { tone: 'quiet', title: `Extend, shorten, or remove the expiry of key ${row.id}` },
         );
+        const scopesBtn = actionButton(
+          'Scopes',
+          () => {
+            onScopes(row, scopesBtn);
+          },
+          { tone: 'quiet', title: `Edit permissions (scopes) of key ${row.id}` },
+        );
         const access = actionButton(
           'Access',
           () => {
@@ -1241,7 +1343,7 @@ function columns(onRevoke, onExpiry, onAccess, onBudget) {
           { tone: 'quiet', title: `Narrow which models, targets and slaves key ${row.id} may use` },
         );
         if (!onBudget) {
-          return buttonRow([expiry, access, button]);
+          return buttonRow([scopesBtn, expiry, access, button]);
         }
         const budget = actionButton(
           'Budget',
@@ -1250,7 +1352,7 @@ function columns(onRevoke, onExpiry, onAccess, onBudget) {
           },
           { tone: 'quiet', title: `Edit the token budget of key ${row.id}` },
         );
-        return buttonRow([expiry, access, budget, button]);
+        return buttonRow([scopesBtn, expiry, access, budget, button]);
       },
     },
   ];
