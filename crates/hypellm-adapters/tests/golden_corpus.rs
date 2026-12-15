@@ -34,6 +34,7 @@ fn adapter_for(family: GoldenFamily) -> Box<dyn Adapter> {
         }
         GoldenFamily::Anthropic => Box::new(AnthropicAdapter),
         GoldenFamily::SemIf => Box::new(hypellm_adapters::SemIfAdapter),
+        GoldenFamily::SystemOne => Box::new(hypellm_adapters::SystemOneAdapter),
     }
 }
 

@@ -659,7 +659,9 @@ fn leave_alias_recovery(state: &RouterState, alias: &AliasId) {
 /// were most likely stopped on purpose, and holding every new caller for the
 /// whole budget only turns a fast refusal into a slow one. A target the probe
 /// does not watch — a fleet deployment, or with probing off — never counts as
-/// outlived, so those keep waiting as before.
+/// outlived, so those keep waiting as before. Nor does one whose provider sets
+/// `on_demand`: an autoscaler starts it, so however long it has been down it
+/// is cold, and the waiting request is what it counts to wake it.
 fn outage_outlived(
     state: &RouterState,
     config: &hypellm_config::ValidatedConfig,
@@ -673,11 +675,18 @@ fn outage_outlived(
     let now = state.clock.now_millis();
     !alias.permitted_targets.is_empty()
         && alias.permitted_targets.iter().all(|target| {
-            state
-                .health
-                .probe_status(target)
-                .and_then(|status| status.unreachable_for_ms(now))
-                .is_some_and(|down| down >= budget_ms)
+            let on_demand = config
+                .snapshot
+                .targets
+                .get(target)
+                .and_then(|t| config.snapshot.providers.get(&t.provider_id))
+                .is_some_and(|provider| provider.on_demand);
+            !on_demand
+                && state
+                    .health
+                    .probe_status(target)
+                    .and_then(|status| status.unreachable_for_ms(now))
+                    .is_some_and(|down| down >= budget_ms)
         })
 }
 
@@ -1994,6 +2003,18 @@ fn no_candidate_error(
         .with_retry_after(CAPACITY_RETRY_AFTER_SECS);
     }
 
+    // Named, so a caller knows which field to drop or which alias to use.
+    if exclusions
+        .iter()
+        .all(|e| e.reason == ExclusionReason::LogprobsUnsupported)
+    {
+        return RouterError::new(
+            ErrorCode::NoEligibleTarget,
+            "no target for this model returns logprobs or accepts logit_bias",
+        )
+        .with_param("logprobs");
+    }
+
     RouterError::new(
         ErrorCode::NoEligibleTarget,
         "no target met the policy, health, and capability requirements",
@@ -2863,13 +2884,46 @@ mod tests {
                 description: None,
             },
         );
-        let exclusions = vec![Exclusion {
-            target: TargetId::new("t").unwrap(),
-            reason: ExclusionReason::ContextWindowTooSmall,
-        }];
+        // One target lacking logprobs does not make logprobs the reason.
+        let exclusions = vec![
+            Exclusion {
+                target: TargetId::new("t").unwrap(),
+                reason: ExclusionReason::ContextWindowTooSmall,
+            },
+            Exclusion {
+                target: TargetId::new("u").unwrap(),
+                reason: ExclusionReason::LogprobsUnsupported,
+            },
+        ];
         let error = no_candidate_error(&exclusions, &snapshot, &request_for("code-premium"));
         assert_eq!(error.code, ErrorCode::NoEligibleTarget);
         assert_eq!(error.status(), 503);
+        assert!(error.param.is_none());
+    }
+
+    #[test]
+    fn a_logprobs_refusal_names_the_field() {
+        let mut snapshot = empty_snapshot();
+        let alias = AliasId::new("code-premium").unwrap();
+        snapshot.aliases.insert(
+            alias.clone(),
+            hypellm_core::target::Alias {
+                id: alias,
+                capability: None,
+                permitted_targets: vec![TargetId::new("t").unwrap()],
+                allow_family_failover: false,
+                llamacpp_sampling: Default::default(),
+                description: None,
+            },
+        );
+        let exclusions = vec![Exclusion {
+            target: TargetId::new("t").unwrap(),
+            reason: ExclusionReason::LogprobsUnsupported,
+        }];
+        let error = no_candidate_error(&exclusions, &snapshot, &request_for("code-premium"));
+        assert_eq!(error.code, ErrorCode::NoEligibleTarget);
+        assert_eq!(error.param.expect("param").as_str(), "logprobs");
+        assert!(error.detail.as_str().contains("logprobs"));
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub enum GoldenFamily {
     Anthropic,
     /// The SemIf scorer's `POST /score` wire format.
     SemIf,
+    /// The `POST /v1/systemone` typed-decision wire format.
+    SystemOne,
 }
 
 impl GoldenFamily {
@@ -73,6 +75,7 @@ impl GoldenFamily {
             Self::OpenAiCompatible => "openai",
             Self::Anthropic => "anthropic",
             Self::SemIf => "semif",
+            Self::SystemOne => "systemone",
         }
     }
 }
@@ -1052,6 +1055,20 @@ const SCORES: &[GoldenScores] = &[
         expect_native_model: Some("Qwen/Qwen3.5-4B"),
         why: "Scores are attached by the option id the router sent, never by position in the reply. A decoder that paired the arrays positionally would give candidate 0 the winning score here, which is the caller's decision inverted rather than a formatting difference.",
     },
+    GoldenScores {
+        name: "golden/systemone_choice",
+        family: GoldenFamily::SystemOne,
+        status: 200,
+        body: r#"{"id":"req_hypellm_golden_systemone","object":"structured_decision","created":1765152000,"model":"Cloudflare/clef-flash","answers":{"0123456789abcdef0123456789abcdef":{"type":"choice","choice":"2","probabilities":{"2":0.5,"0":0.25,"1":0.25},"confidence":0.5}},"usage":{"input_tokens":213,"output_tokens":40},"latency_ms":39}"#,
+        expect: &[
+            ExpectedScore { index: 2, score: 0.5 },
+            ExpectedScore { index: 0, score: 0.25 },
+            ExpectedScore { index: 1, score: 0.25 },
+        ],
+        input_tokens: 213,
+        expect_native_model: Some("Cloudflare/clef-flash"),
+        why: "The union of the fields vLLM-SR d3's card and Kev's README show for a choice answer. Probabilities are keyed by the option name the router sent and listed out of order, so a decoder that paired them positionally scores the wrong document; `output_tokens` counts the serialised answer, not generation, and is not reported as output.",
+    },
 ];
 
 const FAILURES: &[GoldenFailure] = &[
@@ -1090,6 +1107,30 @@ const FAILURES: &[GoldenFailure] = &[
         expect_retriable: true,
         must_not_leak: &["refund"],
         why: "An id the router never sent names a candidate the caller never offered. Defaulting it to position zero would attach a score to somebody else's document.",
+    },
+    GoldenFailure {
+        name: "golden/systemone_error_invalid_request",
+        family: GoldenFamily::SystemOne,
+        path: FailurePath::Response,
+        status: 400,
+        body: r#"{"error":{"message":"A top-level `instructions` field is not accepted; state was 'REFUND CASE 42'","type":"BadRequestError","param":null,"code":400}}"#,
+        expect_class: "invalid_request",
+        expect_provider_code: Some("BadRequestError"),
+        expect_retriable: false,
+        must_not_leak: &["REFUND CASE 42", "instructions"],
+        why: "vLLM's error envelope. The type is an identifier worth recording; the message may echo the state and stays out of the client's error.",
+    },
+    GoldenFailure {
+        name: "golden/systemone_unknown_option",
+        family: GoldenFamily::SystemOne,
+        path: FailurePath::Response,
+        status: 200,
+        body: r#"{"model":"kev-latest","answers":{"q":{"type":"choice","choice":"returns","probabilities":{"0":0.79,"returns":0.21},"confidence":0.79}},"usage":{"input_tokens":101,"output_tokens":161}}"#,
+        expect_class: "protocol_violation",
+        expect_provider_code: Some("option_id"),
+        expect_retriable: true,
+        must_not_leak: &["returns"],
+        why: "An option name the router never sent. Kev's README answers with the caller's own option names; the router sends positions, so a name like this means the scorer answered a different question.",
     },
     GoldenFailure {
         name: "golden/openai_error_rate_limited",

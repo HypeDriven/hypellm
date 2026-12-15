@@ -87,7 +87,7 @@ const FIELDS = {
     { name: 'adopt_unmanaged', label: 'Evict adopted models', type: 'bool' },
   ],
   provider: [
-    { name: 'family', label: 'Family', choices: ['llamacpp', 'openai', 'anthropic', 'deepseek', 'moonshot', 'semif'] },
+    { name: 'family', label: 'Family', choices: ['llamacpp', 'openai', 'anthropic', 'deepseek', 'moonshot', 'semif', 'systemone'] },
     { name: 'scheme', label: 'Scheme', choices: ['http', 'https'] },
     { name: 'host', label: 'Hostname or address', hint: 'A DNS name such as gpu3.lan, or an IP literal.' },
     { name: 'port', label: 'Port', type: 'number' },

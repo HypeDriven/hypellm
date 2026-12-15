@@ -53,10 +53,10 @@ use crate::contract::{
 };
 use hypellm_core::canonical::{
     CanonicalRequest, ContentPart, DocumentSource, ImageSource, LlamaCppSamplers, Operation, ReasoningEffort,
-    ResponseFormat, Role, ToolChoice,
+    ResponseFormat, Role, TokenControls, ToolChoice,
 };
 use hypellm_core::event::{
-    CanonicalEvent, CanonicalUsage, FinishReason, ToolCallDelta, UpstreamErrorClass,
+    CanonicalEvent, CanonicalUsage, FinishReason, TokenLogprob, ToolCallDelta, UpstreamErrorClass,
 };
 use hypellm_core::sensitive::Capped;
 use hypellm_core::target::{Capabilities, ProviderFamily, Target};
@@ -170,6 +170,15 @@ impl Adapter for OpenAiAdapter {
             }
             _ => {}
         }
+        // Encoded on Chat Completions only; never sent where it would be
+        // ignored.
+        if request.requires_logprobs() && (!capabilities.logprobs || request.operation != Operation::Chat) {
+            return Err(ValidationFailure::new(
+                "logprobs_unsupported",
+                "the selected model does not return logprobs or accept logit_bias",
+            )
+            .with_param("logprobs"));
+        }
         if !capabilities.supports_modalities(&request.required_modalities()) {
             return Err(ValidationFailure::new(
                 "modality_unsupported",
@@ -196,6 +205,8 @@ impl Adapter for OpenAiAdapter {
                 "top_p" => "top_p",
                 "frequency_penalty" => "frequency_penalty",
                 "presence_penalty" => "presence_penalty",
+                "top_logprobs" => "top_logprobs",
+                "logit_bias" => "logit_bias",
                 _ => "stop",
             }));
         }
@@ -301,6 +312,7 @@ impl Adapter for OpenAiAdapter {
                     body.push_opt("response_format", encode_response_format(format)?);
                 }
                 push_chat_sampling(&mut body, request, declared_output_limit(meta));
+                push_token_controls(&mut body, &request.sampling.token_controls);
                 // llama.cpp and SGLang read it; OpenAI proper rejects the field.
                 if let (ProviderFamily::LlamaCpp, Some(thinking)) = (self.family, request.sampling.enable_thinking) {
                     let mut kwargs = Object::new();
@@ -400,6 +412,7 @@ impl Adapter for OpenAiAdapter {
                         }
                     }
                 }
+                events.extend(decode_logprobs(choice)?);
                 if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
                     events.push(CanonicalEvent::Finish {
                         reason: FinishReason::parse_openai(reason).unwrap_or(FinishReason::Unrecognized),
@@ -482,6 +495,7 @@ impl Adapter for OpenAiAdapter {
                         }
                     }
                 }
+                events.extend(decode_logprobs(choice)?);
                 if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
                     events.push(CanonicalEvent::Finish {
                         reason: FinishReason::parse_openai(reason).unwrap_or(FinishReason::Unrecognized),
@@ -664,6 +678,69 @@ fn decode_tool_call(call: &Value, index: u32) -> ToolCallDelta {
 fn declared_output_limit(meta: &RequestMeta<'_>) -> Option<u32> {
     let declared = meta.target.capabilities.max_output_tokens;
     (declared != 0).then_some(declared)
+}
+
+/// `logprobs`, `top_logprobs` and `logit_bias`, each only when set.
+/// `validate` has already refused them for a target not declaring `logprobs`.
+fn push_token_controls(body: &mut Object, controls: &TokenControls) {
+    if controls.logprobs {
+        body.push("logprobs", Value::from(true));
+    }
+    body.push_opt("top_logprobs", controls.top_logprobs.map(|n| Value::from(u32::from(n))));
+    if !controls.logit_bias.is_empty() {
+        let mut bias = Object::with_capacity(controls.logit_bias.len());
+        for (id, value) in &controls.logit_bias {
+            bias.push(id.to_string(), Value::from(*value));
+        }
+        body.push("logit_bias", Value::Object(bias));
+    }
+}
+
+/// `choices[].logprobs.content`, bounded per entry to the most alternatives a
+/// request may ask for. `Ok(None)` when the choice carries none; an entry
+/// without a token or a logprob fails the response rather than shifting every
+/// later token's number onto the wrong token.
+fn decode_logprobs(choice: &Value) -> Result<Option<CanonicalEvent>, ErrorClassification> {
+    fn token(entry: &Value, with_top: bool) -> Option<TokenLogprob> {
+        let bytes = match entry.get_present("bytes") {
+            None => None,
+            Some(bytes) => Some(
+                bytes
+                    .as_array()?
+                    .iter()
+                    .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                    .collect::<Option<Vec<u8>>>()?,
+            ),
+        };
+        let top_logprobs = match entry.get_present("top_logprobs") {
+            Some(top) if with_top => top
+                .as_array()?
+                .iter()
+                .take(usize::from(TokenControls::MAX_TOP_LOGPROBS))
+                .map(|t| token(t, false))
+                .collect::<Option<Vec<_>>>()?,
+            Some(_) | None => Vec::new(),
+        };
+        Some(TokenLogprob {
+            token: entry.get("token")?.as_str()?.to_owned(),
+            logprob: entry.get("logprob")?.as_f64()?,
+            bytes,
+            top_logprobs,
+        })
+    }
+    let Some(content) = choice.get_present("logprobs").and_then(|l| l.get_present("content")) else {
+        return Ok(None);
+    };
+    let tokens = content
+        .as_array()
+        .and_then(|entries| entries.iter().map(|e| token(e, true)).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| ErrorClassification {
+            class: UpstreamErrorClass::ProtocolViolation,
+            provider_code: None,
+            safe_detail: Capped::new("the provider sent malformed logprobs", 200),
+            retry_after_secs: None,
+        })?;
+    Ok((!tokens.is_empty()).then_some(CanonicalEvent::Logprobs(tokens)))
 }
 
 /// llama.cpp's repetition and DRY samplers, each only when set: an absent
@@ -1756,6 +1833,97 @@ mod tests {
         assert_eq!(body.opt_field_f64("top_p").unwrap(), Some(0.0));
     }
 
+    fn with_token_controls() -> CanonicalRequest {
+        let mut request = request_fixture();
+        request.sampling.token_controls = TokenControls {
+            logprobs: true,
+            top_logprobs: Some(5),
+            logit_bias: vec![(32, 100.0), (33, 100.0)],
+        };
+        request
+    }
+
+    #[test]
+    fn token_controls_reach_a_chat_target_declaring_logprobs() {
+        let body = encoded(&with_token_controls());
+        assert_eq!(body.opt_field_bool("logprobs").unwrap(), Some(true));
+        assert_eq!(body.opt_field_i64("top_logprobs").unwrap(), Some(5));
+        let bias = body.get("logit_bias").expect("sent");
+        assert_eq!(bias.opt_field_f64("32").unwrap(), Some(100.0));
+        assert_eq!(bias.opt_field_f64("33").unwrap(), Some(100.0));
+        // Unset sends nothing.
+        let plain = encoded(&request_fixture());
+        assert!(["logprobs", "top_logprobs", "logit_bias"].iter().all(|f| plain.get(f).is_none()));
+    }
+
+    #[test]
+    fn token_controls_are_refused_where_they_would_be_ignored() {
+        let request = with_token_controls();
+        let capable = target_fixture().capabilities;
+        assert!(adapter().validate(&request, &capable).is_ok());
+
+        let undeclared = Capabilities { logprobs: false, ..capable.clone() };
+        let refusal = adapter().validate(&request, &undeclared).expect_err("refused");
+        assert_eq!(refusal.code, "logprobs_unsupported");
+
+        // The Responses body has no encoding for them here.
+        let mut responses = with_token_controls();
+        responses.operation = Operation::Responses;
+        assert_eq!(adapter().validate(&responses, &capable).expect_err("refused").code, "logprobs_unsupported");
+    }
+
+    #[test]
+    fn logprobs_decode_from_a_body_and_a_stream_chunk() {
+        let entry = r#"{"token":"B","logprob":-0.1,"bytes":[66],"top_logprobs":[{"token":"B","logprob":-0.1,"bytes":[66]},{"token":"A","logprob":-2.4,"bytes":null}]}"#;
+        let body = format!(
+            r#"{{"id":"1","choices":[{{"message":{{"role":"assistant","content":"B"}},"logprobs":{{"content":[{entry}]}},"finish_reason":"stop"}}]}}"#
+        );
+        let chunk = format!(r#"{{"id":"1","choices":[{{"delta":{{"content":"B"}},"logprobs":{{"content":[{entry}]}}}}]}}"#);
+        let from_body = adapter().decode_response(200, body.as_bytes()).expect("decodes");
+        let from_chunk = adapter().decode_stream_event(None, &chunk).expect("decodes");
+        for events in [from_body, from_chunk] {
+            let tokens = events
+                .iter()
+                .find_map(|e| match e {
+                    CanonicalEvent::Logprobs(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .expect("logprobs event");
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens[0].token, "B");
+            assert_eq!(tokens[0].logprob, -0.1);
+            assert_eq!(tokens[0].bytes.as_deref(), Some(&b"B"[..]));
+            assert_eq!(tokens[0].top_logprobs.len(), 2);
+            assert_eq!(tokens[0].top_logprobs[1].token, "A");
+            assert_eq!(tokens[0].top_logprobs[1].bytes, None);
+        }
+    }
+
+    #[test]
+    fn a_logprob_entry_without_a_number_fails_rather_than_shifting() {
+        let chunk = r#"{"choices":[{"delta":{"content":"B"},"logprobs":{"content":[{"token":"B"}]}}]}"#;
+        let error = adapter().decode_stream_event(None, chunk).expect_err("refused");
+        assert_eq!(error.class, UpstreamErrorClass::ProtocolViolation);
+    }
+
+    #[test]
+    fn an_upstream_sending_too_many_alternatives_is_cut_to_the_maximum() {
+        let alternative = r#"{"token":"A","logprob":-1.0}"#;
+        let top = vec![alternative; 25].join(",");
+        let chunk = format!(
+            r#"{{"choices":[{{"delta":{{"content":"B"}},"logprobs":{{"content":[{{"token":"B","logprob":-0.1,"top_logprobs":[{top}]}}]}}}}]}}"#
+        );
+        let events = adapter().decode_stream_event(None, &chunk).expect("decodes");
+        let tokens = events
+            .iter()
+            .find_map(|e| match e {
+                CanonicalEvent::Logprobs(t) => Some(t),
+                _ => None,
+            })
+            .expect("logprobs event");
+        assert_eq!(tokens[0].top_logprobs.len(), usize::from(TokenControls::MAX_TOP_LOGPROBS));
+    }
+
     #[test]
     fn streaming_adds_the_stream_flag_and_options() {
         let mut request = request_fixture();
@@ -2572,6 +2740,7 @@ mod tests {
                 repeat_penalty: Some(1.0),
                 ..LlamaCppSamplers::default()
             },
+            token_controls: Default::default(),
         };
         let body = encoded(&request);
 

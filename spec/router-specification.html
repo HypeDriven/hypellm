@@ -494,7 +494,7 @@
 </tr>
 <tr>
 <td>sampling</td>
-<td>temperature, top_p, seed, penalties with explicit “unset” distinct from zero.</td>
+<td>temperature, top_p, seed, penalties with explicit “unset” distinct from zero. Token controls (Chat Completions only): <code>logprobs</code>, <code>top_logprobs</code> (at most 20, and only with <code>logprobs</code>), <code>logit_bias</code> (at most 64 token ids, each biased by −100 to 100). A request setting any of them is eligible only for targets declaring <code>logprobs</code> and is excluded elsewhere with <code>logprobs_unsupported</code>, never forwarded to be ignored.</td>
 </tr>
 <tr>
 <td>limits</td>
@@ -1919,7 +1919,7 @@
 <ul>
 <li><strong>Verb</strong> — the kind of work the model does, from a closed vocabulary: <code>chat</code>, <code>vision</code>, <code>document</code>, <code>embeddings</code>, <code>rerank</code>, <code>text-to-speech</code>, <code>text-to-music</code>, <code>text-to-sfx</code>, <code>text-to-image</code>, <code>text-to-video</code>, <code>image-to-video</code>, <code>audio-to-video</code>, <code>lipsync</code>, <code>image-to-3d</code>, <code>text-to-motion</code>. Distinct from <code>Operation</code>, which is the wire shape the caller used: a music model and a speech model both take text and emit audio, and no combination of modalities distinguishes them. An alias may declare a <code>capability</code>; a target that does not declare it is excluded with <code>capability_unsupported</code>.</li>
 <li><strong>Modality</strong> — extended with <code>document</code>. Documents are opaque bounded bytes. <strong>The router MUST NOT parse a document</strong>: no page counting, no text extraction, no rendering, and no format validation beyond matching a declared media type against a closed allowlist. A document URL is forwarded and never dereferenced, following the rule §10 already establishes for images.</li>
-<li><strong>Feature</strong> — tools, structured output, streaming, as before.</li>
+<li><strong>Feature</strong> — tools, structured output, streaming, as before, and <code>logprobs</code> (token log-probabilities and <code>logit_bias</code>, §5.1), excluded with <code>logprobs_unsupported</code>.</li>
 <li><strong>Tier</strong> — context, output, cost ceiling, and now a <code>quality_class</code> floor and a <code>reasoning_efforts</code> list. A request naming a tier no target supports is excluded with <code>reasoning_effort_unsupported</code> rather than silently downgraded.</li>
 </ul>
 <p>Token estimation MUST NOT be byte-derived for documents. Each document part contributes a configured constant, declared per target with a router-wide default, erring high. A reasoning tier's <code>output_multiplier</code> MUST be applied <strong>at reservation</strong>, before outbound I/O; reserving unmultiplied would let a single JSON field consume several times the held allowance.</p>

@@ -245,10 +245,27 @@ fn router_down_since_zero(
     FakeUpstream,
     std::sync::Arc<hypellm_core::time::TestClock>,
 ) {
+    router_down_since_zero_with(wait_ms, "", extra_settings)
+}
+
+/// [`router_down_since_zero`], with `provider_fields` added to the provider.
+fn router_down_since_zero_with(
+    wait_ms: u64,
+    provider_fields: &str,
+    extra_settings: &str,
+) -> (
+    hypellm_router::testing::TestRouter,
+    FakeUpstream,
+    std::sync::Arc<hypellm_core::time::TestClock>,
+) {
     use hypellm_core::health::{BreakerConfig, HealthRegistry};
     use std::sync::Arc;
     let upstream = FakeUpstream::start(CannedResponse::json(200, OK_BODY));
-    let text = config(upstream.address.port(), wait_ms)
+    let text = default_config_text(upstream.address.port())
+        .replace(
+            "egress=local\n",
+            &format!("egress=local recovery_wait_ms={wait_ms} {provider_fields}\n"),
+        )
         .replace("max_attempts=3", &format!("max_attempts=3 {extra_settings}"));
     let mut router = router_with_config(&upstream, &text);
     let clock = Arc::new(hypellm_core::time::TestClock::new());
@@ -296,6 +313,58 @@ fn an_outage_older_than_its_recovery_wait_is_refused_at_once_with_a_retry_hint()
     assert_eq!(
         router.state.telemetry.metrics.counter_value(names::RECOVERY_WAITS, &outlived),
         Some(1)
+    );
+}
+
+/// Reads the recovery pending gauge at the moment the wait begins.
+struct PendingAtWait {
+    telemetry: std::sync::Arc<hypellm_telemetry::Telemetry>,
+    seen: Option<i64>,
+}
+
+impl EventSink for PendingAtWait {
+    fn deliver(&mut self, _event: &CanonicalEvent) -> Result<(), SinkClosed> {
+        Ok(())
+    }
+    fn recovery_wait(&mut self) {
+        let pending = Labels::new()
+            .with(LabelName::Reason, "recovery")
+            .with(LabelName::Alias, "test-alias")
+            .with(LabelName::Target, "local:model");
+        self.seen = self.telemetry.metrics.gauge_value(names::PENDING_REQUESTS, &pending);
+    }
+}
+
+#[test]
+fn a_request_to_an_on_demand_target_down_longer_than_its_recovery_wait_still_waits_and_counts_as_pending() {
+    // The same outage the test above refuses, on a provider an autoscaler
+    // starts on demand: an autoscaler that reads the pending gauge would never
+    // wake a model whose requests are refused before they are counted.
+    use hypellm_core::time::Clock;
+    let (router, upstream, clock) = router_down_since_zero_with(60_000, "on_demand=true", "");
+    clock.advance(60_001);
+    let before = clock.now_millis();
+    let mut sink = PendingAtWait {
+        telemetry: router.state.telemetry.clone(),
+        seen: None,
+    };
+    let outcome = pipeline::execute(
+        &router.state,
+        &far_deadline(&router),
+        &[],
+        PermissionSet::empty(),
+        &mut sink,
+    );
+    assert!(outcome.recovery_waited, "it must have waited");
+    assert!(clock.now_millis() >= before + 60_000, "for the whole recovery wait");
+    assert_eq!(sink.seen, Some(1), "and been counted as pending while it did");
+    assert_eq!(upstream.served(), 0);
+    let outlived = Labels::new()
+        .with(LabelName::Outcome, "outlived")
+        .with(LabelName::Alias, "test-alias");
+    assert_eq!(
+        router.state.telemetry.metrics.counter_value(names::RECOVERY_WAITS, &outlived),
+        None
     );
 }
 

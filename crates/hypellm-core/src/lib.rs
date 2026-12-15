@@ -167,6 +167,7 @@ mod invariant_tests {
                 enabled: true,
                 egress_profile: "local".to_owned(),
                 recovery_wait_ms: 0,
+                on_demand: false,
             },
         );
         s.targets.insert(
@@ -370,6 +371,7 @@ mod invariant_tests {
             ExclusionReason::ModalityUnsupported,
             ExclusionReason::ToolsUnsupported,
             ExclusionReason::StructuredOutputUnsupported,
+            ExclusionReason::LogprobsUnsupported,
             ExclusionReason::StreamingUnsupported,
             ExclusionReason::ContextWindowTooSmall,
             ExclusionReason::OutputLimitTooSmall,

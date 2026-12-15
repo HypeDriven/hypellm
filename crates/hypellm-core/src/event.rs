@@ -272,6 +272,38 @@ impl fmt::Debug for ToolCallDelta {
     }
 }
 
+/// The log-probability of one output token, as the provider reported it.
+#[derive(Clone, PartialEq)]
+pub struct TokenLogprob {
+    /// The token text.
+    pub token: String,
+    /// Its natural-log probability.
+    pub logprob: f64,
+    /// Its UTF-8 bytes, when the provider sends them.
+    pub bytes: Option<Vec<u8>>,
+    /// The most likely alternatives at this position, each with an empty
+    /// `top_logprobs` of its own. At most `TokenControls::MAX_TOP_LOGPROBS`.
+    pub top_logprobs: Vec<TokenLogprob>,
+}
+
+impl TokenLogprob {
+    /// Memory this entry holds: its struct plus heap bytes, alternatives
+    /// included.
+    fn held_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.token.len()
+            + self.bytes.as_ref().map_or(0, Vec::len)
+            + self.top_logprobs.iter().map(Self::held_bytes).sum::<usize>()
+    }
+}
+
+impl fmt::Debug for TokenLogprob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The token is model output: sensitive like any other.
+        write!(f, "TokenLogprob {{ {} bytes, top: {} }}", self.token.len(), self.top_logprobs.len())
+    }
+}
+
 /// A canonical stream event.
 #[derive(Clone, PartialEq)]
 pub enum CanonicalEvent {
@@ -289,6 +321,9 @@ pub enum CanonicalEvent {
     ReasoningDelta(String),
     /// A fragment of a tool call.
     ToolCallDelta(ToolCallDelta),
+    /// Log-probabilities of the output tokens just sent, for a request that
+    /// asked for them.
+    Logprobs(Vec<TokenLogprob>),
     /// An embedding vector, for embedding operations.
     Embedding {
         /// Position in the input batch.
@@ -338,6 +373,7 @@ impl CanonicalEvent {
             Self::TextDelta(_)
                 | Self::ReasoningDelta(_)
                 | Self::ToolCallDelta(_)
+                | Self::Logprobs(_)
                 | Self::Embedding { .. }
                 | Self::Score { .. }
         )
@@ -362,6 +398,7 @@ impl CanonicalEvent {
             }
             Self::TextDelta(t) | Self::ReasoningDelta(t) => t.len(),
             Self::ToolCallDelta(d) => d.arguments_delta.len(),
+            Self::Logprobs(tokens) => tokens.iter().map(TokenLogprob::held_bytes).sum(),
             Self::Embedding { values, .. } => values.len() * 4,
             Self::Score { .. } | Self::Usage(_) | Self::Finish { .. } => 0,
             Self::Error(e) => e.detail.as_str().len(),
@@ -384,6 +421,7 @@ impl fmt::Debug for CanonicalEvent {
             Self::TextDelta(t) => write!(f, "TextDelta({} bytes)", t.len()),
             Self::ReasoningDelta(t) => write!(f, "ReasoningDelta({} bytes)", t.len()),
             Self::ToolCallDelta(d) => write!(f, "{d:?}"),
+            Self::Logprobs(tokens) => write!(f, "Logprobs({} tokens)", tokens.len()),
             Self::Embedding { index, values } => {
                 write!(f, "Embedding {{ index: {index}, dims: {} }}", values.len())
             }
@@ -428,6 +466,13 @@ pub mod limits {
     /// endpoint bounds the candidate list itself — so reaching this means a
     /// provider answered a question nobody asked.
     pub const MAX_SCORES: usize = 4_096;
+    /// Output tokens' log-probabilities in one response: above any declared
+    /// `max_output`.
+    pub const MAX_LOGPROB_TOKENS: usize = 262_144;
+    /// Memory held by accumulated log-probabilities, counting each entry's
+    /// struct and heap bytes: a token carries up to 20 alternatives, so the
+    /// token count alone does not bound it.
+    pub const MAX_LOGPROB_BYTES: usize = 64 * 1024 * 1024;
 }
 
 /// Accumulates a stream into a complete response.
@@ -447,6 +492,8 @@ pub struct ResponseAccumulator {
     pub embeddings: Vec<(u32, Vec<f32>)>,
     /// Relevance scores, as `(candidate index, score)`.
     pub scores: Vec<(u32, f32)>,
+    /// Output tokens' log-probabilities, in order.
+    pub logprobs: Vec<TokenLogprob>,
     /// Usage, once seen.
     pub usage: Option<CanonicalUsage>,
     /// Finish reason, once seen.
@@ -461,6 +508,8 @@ pub struct ResponseAccumulator {
     saw_output: bool,
     /// Whether any bound in [`limits`] was reached and content discarded.
     truncated: bool,
+    /// Bytes held by `logprobs`, against [`limits::MAX_LOGPROB_BYTES`].
+    logprob_bytes: usize,
     /// Tool-call index to position in `tool_calls`.
     ///
     /// Without this, every `ToolCallDelta` scanned the whole vector to find its
@@ -565,6 +614,19 @@ impl ResponseAccumulator {
                     return;
                 }
                 self.scores.push((*index, *score));
+            }
+            CanonicalEvent::Logprobs(tokens) => {
+                for token in tokens {
+                    let size = token.held_bytes();
+                    if self.logprobs.len() >= limits::MAX_LOGPROB_TOKENS
+                        || self.logprob_bytes.saturating_add(size) > limits::MAX_LOGPROB_BYTES
+                    {
+                        self.truncated = true;
+                        break;
+                    }
+                    self.logprob_bytes += size;
+                    self.logprobs.push(token.clone());
+                }
             }
             CanonicalEvent::Usage(u) => {
                 self.usage = Some(match self.usage {
@@ -784,6 +846,32 @@ mod tests {
     }
 
     #[test]
+    fn accumulated_logprobs_are_bounded_and_report_truncation() {
+        let token = TokenLogprob { token: "x".to_owned(), logprob: -1.0, bytes: None, top_logprobs: Vec::new() };
+        let mut acc = ResponseAccumulator::new();
+        acc.push(&CanonicalEvent::Logprobs(vec![token.clone(); 3]));
+        assert_eq!(acc.logprobs.len(), 3);
+        assert!(!acc.truncated());
+        acc.push(&CanonicalEvent::Logprobs(vec![token; limits::MAX_LOGPROB_TOKENS]));
+        assert_eq!(acc.logprobs.len(), limits::MAX_LOGPROB_TOKENS);
+        assert!(acc.truncated());
+    }
+
+    #[test]
+    fn accumulated_logprobs_are_bounded_by_bytes_not_only_tokens() {
+        // 20 wide alternatives per token: far under the token cap, far over the byte cap.
+        let wide = TokenLogprob { token: "x".repeat(64), logprob: -1.0, bytes: Some(vec![b'x'; 64]), top_logprobs: Vec::new() };
+        let token = TokenLogprob { top_logprobs: vec![wide; 20], ..TokenLogprob { token: "x".to_owned(), logprob: -1.0, bytes: None, top_logprobs: Vec::new() } };
+        let mut acc = ResponseAccumulator::new();
+        for _ in 0..100 {
+            acc.push(&CanonicalEvent::Logprobs(vec![token.clone(); 1_000]));
+        }
+        assert!(acc.logprobs.len() < limits::MAX_LOGPROB_TOKENS);
+        assert!(acc.logprob_bytes <= limits::MAX_LOGPROB_BYTES);
+        assert!(acc.truncated());
+    }
+
+    #[test]
     fn truncation_lands_on_a_character_boundary() {
         // A completion cut mid-character would fail to serialise, turning a
         // large response into an error rather than a short one.
@@ -942,6 +1030,7 @@ mod tests {
             }
             .is_semantic_output()
         );
+        assert!(CanonicalEvent::Logprobs(Vec::new()).is_semantic_output());
 
         // These do not commit the router to a model: failover is still legal.
         assert!(
