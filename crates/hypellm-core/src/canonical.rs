@@ -614,6 +614,56 @@ pub struct Sampling {
     /// llama.cpp's repetition samplers. Only llama.cpp-family servers receive
     /// them; another family's request simply goes without.
     pub llamacpp: LlamaCppSamplers,
+    /// `logprobs`, `top_logprobs` and `logit_bias`. Unlike `llamacpp`, never
+    /// dropped: a request that sets any of them is routed only to a target
+    /// declaring `logprobs`, and refused when there is none.
+    pub token_controls: TokenControls,
+}
+
+/// Per-token log-probabilities and token bias, under the OpenAI Chat
+/// Completions names.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TokenControls {
+    /// Return the log-probability of each output token.
+    pub logprobs: bool,
+    /// How many most likely alternatives to return per token. Requires
+    /// `logprobs`.
+    pub top_logprobs: Option<u8>,
+    /// Token id to bias, sorted by id with no repeats.
+    pub logit_bias: Vec<(u32, f64)>,
+}
+
+impl TokenControls {
+    /// The most `top_logprobs`: OpenAI's own limit.
+    pub const MAX_TOP_LOGPROBS: u8 = 20;
+    /// The most `logit_bias` entries. The router's own bound; a choice among a
+    /// few answers needs a few tokens each.
+    pub const MAX_LOGIT_BIAS: usize = 64;
+    /// Accepted bias values, OpenAI's range.
+    pub const BIAS_RANGE: core::ops::RangeInclusive<f64> = -100.0..=100.0;
+
+    /// True when the caller set any of the three.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.logprobs || self.top_logprobs.is_some() || !self.logit_bias.is_empty()
+    }
+
+    /// Validate, returning the name of the first offending field.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self.top_logprobs {
+            Some(n) if n > Self::MAX_TOP_LOGPROBS || !self.logprobs => return Err("top_logprobs"),
+            Some(_) | None => {}
+        }
+        if self.logit_bias.len() > Self::MAX_LOGIT_BIAS
+            || self
+                .logit_bias
+                .iter()
+                .any(|(_, b)| !b.is_finite() || !Self::BIAS_RANGE.contains(b))
+        {
+            return Err("logit_bias");
+        }
+        Ok(())
+    }
 }
 
 /// llama.cpp's repetition and DRY samplers, as the client spelled them in the
@@ -717,6 +767,7 @@ impl Sampling {
             && self.stop.is_empty()
             && self.enable_thinking.is_none()
             && self.llamacpp.is_unset()
+            && !self.token_controls.is_set()
     }
 
     /// Validate ranges, returning the name of the first out-of-range field.
@@ -748,6 +799,7 @@ impl Sampling {
         if self.stop.len() > 8 {
             return Err("stop");
         }
+        self.token_controls.validate()?;
         self.llamacpp.validate()
     }
 }
@@ -1189,6 +1241,12 @@ impl CanonicalRequest {
         )
     }
 
+    /// True when the request needs a target declaring `logprobs`.
+    #[must_use]
+    pub fn requires_logprobs(&self) -> bool {
+        self.sampling.token_controls.is_set()
+    }
+
     /// Input bytes excluding document parts.
     ///
     /// The basis for the byte-derived half of the estimate. Documents are
@@ -1533,6 +1591,22 @@ mod tests {
         };
         assert!(!zero.is_unset());
         assert_ne!(unset.temperature, zero.temperature);
+    }
+
+    #[test]
+    fn token_controls_are_bounded_and_top_logprobs_needs_logprobs() {
+        let check = |token_controls: TokenControls| Sampling { token_controls, ..Sampling::default() }.validate();
+        let on = TokenControls { logprobs: true, ..TokenControls::default() };
+        assert_eq!(check(TokenControls { top_logprobs: Some(20), ..on.clone() }), Ok(()));
+        assert_eq!(check(TokenControls { top_logprobs: Some(21), ..on.clone() }), Err("top_logprobs"));
+        // OpenAI refuses top_logprobs without logprobs; so does the router.
+        assert_eq!(check(TokenControls { top_logprobs: Some(5), ..TokenControls::default() }), Err("top_logprobs"));
+        assert_eq!(check(TokenControls { logit_bias: vec![(1, 100.0), (2, -100.0)], ..TokenControls::default() }), Ok(()));
+        assert_eq!(check(TokenControls { logit_bias: vec![(1, 100.5)], ..TokenControls::default() }), Err("logit_bias"));
+        assert_eq!(check(TokenControls { logit_bias: vec![(1, f64::NAN)], ..TokenControls::default() }), Err("logit_bias"));
+        let too_many = (0..=64).map(|id| (id, 1.0)).collect();
+        assert_eq!(check(TokenControls { logit_bias: too_many, ..TokenControls::default() }), Err("logit_bias"));
+        assert!(!Sampling { token_controls: on, ..Sampling::default() }.is_unset());
     }
 
     #[test]

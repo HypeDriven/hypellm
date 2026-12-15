@@ -184,6 +184,10 @@ pub enum ProviderFamily {
     /// [`Operation::Rerank`] and no other operation
     /// (`crates/hypellm-adapters/src/semif.rs`).
     SemIf,
+    /// A typed-decision scorer serving `POST /v1/systemone` (Kev, Clef-flash,
+    /// vLLM-SR d3, decider-2b). Rerank only, like SemIf
+    /// (`crates/hypellm-adapters/src/systemone.rs`).
+    SystemOne,
 }
 
 impl ProviderFamily {
@@ -198,6 +202,7 @@ impl ProviderFamily {
             Self::Moonshot => "moonshot",
             Self::GenericOpenAi => "generic_openai",
             Self::SemIf => "semif",
+            Self::SystemOne => "systemone",
             Self::Job => "job",
         }
     }
@@ -213,6 +218,7 @@ impl ProviderFamily {
             "moonshot" | "kimi" => Self::Moonshot,
             "generic_openai" => Self::GenericOpenAi,
             "semif" => Self::SemIf,
+            "systemone" => Self::SystemOne,
             "job" => Self::Job,
             _ => return None,
         })
@@ -235,6 +241,7 @@ impl ProviderFamily {
             Self::Moonshot,
             Self::GenericOpenAi,
             Self::SemIf,
+            Self::SystemOne,
             Self::Job,
         ]
     }
@@ -361,6 +368,10 @@ pub struct Provider {
     /// candidate is unreachable, in milliseconds. Zero fails at once.
     /// Defaults to fifteen minutes for machines and active fleet providers.
     pub recovery_wait_ms: u64,
+    /// Whether something outside the router (an autoscaler) starts this
+    /// provider on demand, so an outage of any length is a cold start, never
+    /// "stopped on purpose": its targets never count as outlived.
+    pub on_demand: bool,
 }
 
 /// What a target can do.
@@ -400,6 +411,8 @@ pub struct Capabilities {
     pub json_mode: bool,
     /// Whether it supports schema-constrained output.
     pub structured_output: bool,
+    /// Whether it honours `logprobs`, `top_logprobs` and `logit_bias` on chat.
+    pub logprobs: bool,
     /// Whether it exposes reasoning content.
     pub reasoning: bool,
     /// Whether prompt caching may be requested.
@@ -436,6 +449,7 @@ impl Default for Capabilities {
             parallel_tool_calls: false,
             json_mode: false,
             structured_output: false,
+            logprobs: false,
             reasoning: false,
             prompt_caching: false,
             max_context_tokens: 0,
@@ -778,6 +792,7 @@ mod tests {
         assert!(!c.tools);
         assert!(!c.json_mode);
         assert!(!c.structured_output);
+        assert!(!c.logprobs);
         assert!(!c.prompt_caching);
         assert_eq!(c.max_context_tokens, 0);
         assert_eq!(c.max_output_tokens, 0);

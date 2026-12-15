@@ -122,6 +122,7 @@ fn capabilities() -> Capabilities {
         parallel_tool_calls: true,
         json_mode: true,
         structured_output: true,
+        logprobs: false,
         reasoning: false,
         prompt_caching: false,
         max_context_tokens: 200_000,
@@ -159,6 +160,7 @@ fn snapshot(rng: &mut Rng) -> PolicySnapshot {
                 enabled: true,
                 egress_profile: "remote".to_owned(),
                 recovery_wait_ms: 0,
+                on_demand: false,
             },
         );
 

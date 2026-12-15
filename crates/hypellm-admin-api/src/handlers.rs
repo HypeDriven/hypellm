@@ -8104,6 +8104,7 @@ fn capabilities_value(capabilities: &hypellm_core::target::Capabilities) -> Valu
         "structured_output",
         Value::from(capabilities.structured_output),
     );
+    caps.push("logprobs", Value::from(capabilities.logprobs));
     caps.push(
         "max_context_tokens",
         Value::from(u64::from(capabilities.max_context_tokens)),

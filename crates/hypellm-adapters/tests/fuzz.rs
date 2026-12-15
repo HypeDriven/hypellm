@@ -36,11 +36,12 @@ use hypellm_test_corpus::golden;
 
 const ITERATIONS: u32 = 20_000;
 
-fn families() -> [ProviderFamily; 3] {
+fn families() -> [ProviderFamily; 4] {
     [
         ProviderFamily::OpenAi,
         ProviderFamily::Anthropic,
         ProviderFamily::SemIf,
+        ProviderFamily::SystemOne,
     ]
 }
 
@@ -49,6 +50,7 @@ fn family_for(family: golden::GoldenFamily) -> ProviderFamily {
         golden::GoldenFamily::OpenAiCompatible => ProviderFamily::OpenAi,
         golden::GoldenFamily::Anthropic => ProviderFamily::Anthropic,
         golden::GoldenFamily::SemIf => ProviderFamily::SemIf,
+        golden::GoldenFamily::SystemOne => ProviderFamily::SystemOne,
     }
 }
 
@@ -273,9 +275,22 @@ fn a_mutated_scorer_reply_never_yields_a_misattributed_score() {
     // relevance. Every mutation that decodes at all must produce scores whose
     // indices are ones this adapter could have sent: unique, and inside the
     // option range the scorer itself enforces.
-    let seeds: Vec<&[u8]> = golden::scores().iter().map(|s| s.body.as_bytes()).collect();
-    assert!(!seeds.is_empty(), "the corpus supplied no scorer replies");
-    let adapter = adapter_for(ProviderFamily::SemIf);
+    for (family, max) in [
+        (ProviderFamily::SemIf, hypellm_adapters::semif::MAX_OPTIONS),
+        (ProviderFamily::SystemOne, hypellm_adapters::systemone::MAX_OPTIONS),
+    ] {
+        scores_stay_attributable(family, u32::try_from(max).unwrap());
+    }
+}
+
+fn scores_stay_attributable(family: ProviderFamily, max: u32) {
+    let seeds: Vec<&[u8]> = golden::scores()
+        .iter()
+        .filter(|s| family_for(s.family) == family)
+        .map(|s| s.body.as_bytes())
+        .collect();
+    assert!(!seeds.is_empty(), "the corpus supplied no {family} replies");
+    let adapter = adapter_for(family);
     let mut rng = Rng::new(0xada9_0009);
     let mut decoded_any = false;
 
@@ -291,8 +306,8 @@ fn a_mutated_scorer_reply_never_yields_a_misattributed_score() {
             };
             decoded_any = true;
             assert!(
-                *index < 16,
-                "a score was attributed to candidate {index}, which no request can have offered"
+                *index < max,
+                "{family}: a score was attributed to candidate {index}, which no request can have offered"
             );
             assert!(
                 score.is_finite(),
@@ -305,14 +320,14 @@ fn a_mutated_scorer_reply_never_yields_a_misattributed_score() {
             seen.push(*index);
         }
         assert!(
-            seen.len() <= 16,
-            "a reply produced {} scores for a scorer that takes at most 16 options",
+            seen.len() <= usize::try_from(max).unwrap(),
+            "{family}: a reply produced {} scores for a scorer that takes at most {max} options",
             seen.len()
         );
     }
     assert!(
         decoded_any,
-        "no mutation decoded to a score, so this target asserted nothing"
+        "{family}: no mutation decoded to a score, so this target asserted nothing"
     );
 }
 

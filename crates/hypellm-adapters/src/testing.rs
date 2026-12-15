@@ -53,6 +53,7 @@ pub fn target_fixture() -> Target {
             parallel_tool_calls: true,
             json_mode: true,
             structured_output: true,
+            logprobs: true,
             reasoning: false,
             prompt_caching: false,
             max_context_tokens: 128_000,
@@ -89,6 +90,7 @@ pub fn anthropic_target_fixture() -> Target {
         capabilities: Capabilities {
             operations: vec![Operation::Chat],
             prompt_caching: true,
+            logprobs: false,
             max_context_tokens: 200_000,
             max_output_tokens: 8_192,
             ..target_fixture().capabilities
