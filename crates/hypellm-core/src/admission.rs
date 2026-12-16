@@ -1760,13 +1760,6 @@ impl AdmissionController {
         self.targets.read().ok()?.get(target).cloned()
     }
 
-    /// Whether a target has any concurrency left, for the routing filter.
-    #[must_use]
-    pub fn target_has_capacity(&self, target: &TargetId) -> bool {
-        self.target_scope(target)
-            .is_none_or(|s| s.has_capacity())
-    }
-
     /// A tenant's scope, if one exists yet.
     ///
     /// Deliberately not the internal [`Self::tenant_scope`], which creates one

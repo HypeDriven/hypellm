@@ -2247,15 +2247,6 @@ impl FleetRuntime {
         );
     }
 
-    /// Count a job taken out of queue order, `reordered` or `starving`.
-    pub fn count_job_schedule(&self, outcome: &str) {
-        self.telemetry.count(
-            names::FLEET_SCHEDULE_DECISIONS,
-            "Churn-aware scheduling decisions, by host and outcome.",
-            &Labels::one(LabelName::Outcome, outcome),
-        );
-    }
-
     /// How a job's alias stands on the fleet right now, for job ordering.
     ///
     /// `Warm` when any of its targets is unmanaged or has a deployment

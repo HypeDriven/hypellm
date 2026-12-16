@@ -5,7 +5,6 @@
 //! those is a type here rather than an ad-hoc string at a call site, so a
 //! handler cannot forget one.
 
-use hypellm_crypto::Digest;
 use core::fmt;
 use wire_json::{Object, Value, to_canonical_vec, to_string};
 
@@ -427,12 +426,6 @@ pub fn list_envelope(items: Vec<Value>, next_cursor: Option<String>) -> Value {
 
 fn next_cursor_present(root: &Object) -> bool {
     root.get("next_cursor").is_some_and(|v| !v.is_null())
-}
-
-/// A short digest for display.
-#[must_use]
-pub fn short_digest(digest: Digest) -> String {
-    digest.short()
 }
 
 #[cfg(test)]

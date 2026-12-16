@@ -22,7 +22,7 @@
 //! would send a verb nobody asked for, while a skipped one expires and is
 //! audited.
 
-use crate::activation::{ActivationOutcome, ActivationRecord};
+use crate::activation::ActivationOutcome;
 use crate::state::{Lease, LeaseOperation};
 use hypellm_core::ids::{DeploymentId, HostId, LeaseId};
 use wire_json::{Limits, Object, Value};
@@ -111,23 +111,6 @@ pub struct ActivationSummary {
     /// estimate. Absent in records from before it existed, which were all
     /// activations.
     pub operation: LeaseOperation,
-}
-
-impl ActivationSummary {
-    /// Flatten an in-memory record.
-    #[must_use]
-    pub fn from_record(record: &ActivationRecord, now_ms: u64) -> Self {
-        Self {
-            deployment: record.lease.deployment.clone(),
-            host: record.host.clone(),
-            outcome: record.outcome.unwrap_or(ActivationOutcome::Failed),
-            duration_ms: record.duration_ms(now_ms),
-            evicted: record.evicted.clone(),
-            decision_id: record.lease.decision_id.clone(),
-            finished_ms: record.finished_ms.unwrap_or(now_ms),
-            operation: record.lease.operation,
-        }
-    }
 }
 
 /// Encode an activation outcome for the durable log.

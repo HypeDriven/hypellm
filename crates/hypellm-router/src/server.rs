@@ -464,7 +464,6 @@ pub struct Server {
     config: ServerConfig,
     shutdown: Arc<AtomicBool>,
     active: Arc<AtomicU64>,
-    accepted: Arc<AtomicU64>,
     clock: Arc<dyn Clock>,
     metrics: Option<ListenerMetrics>,
 }
@@ -500,7 +499,6 @@ impl Server {
             config,
             shutdown: Arc::new(AtomicBool::new(false)),
             active: Arc::new(AtomicU64::new(0)),
-            accepted: Arc::new(AtomicU64::new(0)),
             clock,
             metrics: None,
         })
@@ -540,12 +538,6 @@ impl Server {
         self.active.load(Ordering::SeqCst)
     }
 
-    /// Connections accepted since start.
-    #[must_use]
-    pub fn accepted_connections(&self) -> u64 {
-        self.accepted.load(Ordering::SeqCst)
-    }
-
     /// Serve until shutdown is requested.
     ///
     /// Specification 20.1: "Graceful shutdown stops admission, drains within
@@ -575,8 +567,6 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => continue,
             };
-
-            self.accepted.fetch_add(1, Ordering::SeqCst);
 
             // The admission bound, enforced before any per-connection state is
             // allocated. Past the cap the router answers rather than queueing,
